@@ -6,7 +6,7 @@ namespace OhMyStars;
 
 // Bridges the mod to the game's built-in 3D star system (InstancedStarTechnique since v2026.10.X.5597).
 // Each star is stored as a unit direction from the Sun plus an inverse distance in parsecs; the shader moves
-// it with the observer: shifted = normalize(direction - observerPc * inverseParsecs). Overlays (asterism
+// it with the observer: shifted = normalize(direction - observerPc * inverseParsecs). Overlays (constellation
 // lines, labels, pointers) use the same formula so they stay locked to the rendered stars.
 internal static class GameStarSpace
 {

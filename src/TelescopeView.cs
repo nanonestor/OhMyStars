@@ -2,6 +2,7 @@ using Brutal.ImGuiApi;
 using Brutal.Numerics;
 using Core;
 using KSA;
+using System.Globalization;
 
 namespace OhMyStars;
 
@@ -23,21 +24,63 @@ internal static class TelescopeView {
 
     // Zoom presets: label + field of view. ~50 degrees is the default game
     // camera, so 20 degrees reads as roughly 2.5x and so on.
-    private static readonly (string Label, float FovDegrees)[] ZoomLevels = {
-        ("1x (50\u00b0)", 50f),
-        ("2.5x (20\u00b0)", 20f),
-        ("5x (10\u00b0)", 10f),
-        ("10x (5\u00b0)", 5f),
-        ("25x (2\u00b0)", 2f),
-        ("50x (1\u00b0)", 1f),
-        ("100x (0.5\u00b0)", 0.5f),
-        ("200x (0.25\u00b0)", 0.25f),
-        ("300x (0.167\u00b0)", 0.167f),
-        ("400x (0.125\u00b0)", 0.125f)
+    private static readonly (string Label, float FovDegrees, float zoomMultiple)[] ZoomLevels = {
+        ("1x (50\u00b0)", 50f, 1f),
+        ("2.5x (20\u00b0)", 20f, 2.5f),
+        ("5x (10\u00b0)", 10f, 5f),
+        ("10x (5\u00b0)", 5f, 10f),
+        ("25x (2\u00b0)", 2f, 25f),
+        ("50x (1\u00b0)", 1f, 50f),
+        ("100x (0.5\u00b0)", 0.5f, 100f),
+        ("200x (0.25\u00b0)", 0.25f, 200f),
+        ("300x (0.167\u00b0)", 0.167f, 300f),
+        ("400x (0.125\u00b0)", 0.125f, 400f)
     };
 
+    private static readonly (string label, int index, bool flipHorizontal, bool flipVertical)[] TelescopeType =
+    {
+        ("No image flip", 0, false, false),
+        ("Telescope standard / straight through", 1, true, true),
+        ("Telescope w/ star diagonal vertical", 2, true, false),
+        ("Telescope w/ star diagonal horizontal", 3, false, true),
+        
+    };
+
+    private static bool drawCrosshair = false;
     private static int _zoomIndex = 3;
+    private static int _telescopeTypeIndex = 0;
     private static bool _viewportClaimFailed;
+
+    // Viewport size: the base edge length in pixels, scaled by the multiplier the size dropdown
+    // selects. The selection is stored regardless of whether the viewport currently exists and is
+    // applied when it gets claimed, or immediately when it is already open.
+    private const int BaseViewportSizePixels = 600;
+    private static readonly float[] ViewportSizeMultipliers = { 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f };
+    private static int _viewportSizeIndex = 2; // 1.0x
+    private const string ViewportWindowName = "Telescope##OhMyStarsTelescope";
+    private static int2 ViewportSizePixels {
+        get {
+            int edge = (int)MathF.Round(BaseViewportSizePixels * ViewportSizeMultipliers[_viewportSizeIndex]);
+            return new int2(edge, edge);
+        }
+    }
+
+    // The game derives the render-target size from the ImGui window's content region every frame
+    // (GameViewport.SettleContentSize re-requests the content size after it stabilizes), so a bare
+    // RequestResize only holds for a frame. The ImGui window itself must be resized: the target
+    // content size plus the window decorations (padding and title bar).
+    private static void ApplyViewportSize(IGameViewport viewport) {
+        int2 target = ViewportSizePixels;
+        viewport.RequestResize(target);
+        float2 windowSize = new float2(
+            target.X + ImGui.GetStyle().WindowPadding.X * 2f,
+            target.Y + ImGui.GetStyle().WindowPadding.Y * 2f + ImGui.GetFrameHeight());
+        ImGui.SetWindowSize(ViewportWindowName, in windowSize, ImGuiCond.Always);
+    }
+
+    // True while the telescope crosshair is live-picking, so background overlays keep collecting
+    // pick targets even when mouse clicking is disabled.
+    internal static bool CrosshairPicking => TelescopePresent && IsActive && IsPowered && drawCrosshair;
 
     internal static bool TelescopePresent { get; private set; }
 
@@ -165,12 +208,15 @@ internal static class TelescopeView {
         }
         _viewportClaimFailed = false;
         viewport.SetVisible(inValue: true);
-        viewport.RequestResize(new int2(560, 560));
+        viewport.SetResizeAllowed(true);
+        ApplyViewportSize(viewport);
         viewport.SetCameraMode(CameraMode.Fixed);
         viewport.FixedController.Camera.SetFollow(_vehicle, tidalLocking: true, changeControl: false);
         viewport.FixedController.DockingConnector = _boresight;
+        // rotates the viewport 180 degrees using the Rotate arguments Rotate(double3 axis, float angle)
+        //viewport.GetCamera().Rotate(new double3(0, 0, 0), angle: 180);
         viewport.GetCamera().SetFieldOfView(ZoomLevels[_zoomIndex].FovDegrees);
-        viewport.SetName("Telescope##OhMyStarsTelescope");
+        viewport.SetName(ViewportWindowName);
     }
 
     private static void ReleaseViewport() {
@@ -211,8 +257,8 @@ internal static class TelescopeView {
         return watts >= 1000.0 ? $"{watts / 1000.0:0.00} kW" : $"{watts:0} W";
     }
 
-    // Right-aligned electrical readout for the top of the mod window.
-    internal static void DrawWindowStatus() {
+    // Charge / draw readout shown in the Telescope tab above the activation button.
+    internal static void DrawElectricalReadout() {
         if(!TelescopePresent || !TryGetElectrical(out double charge, out double capacity, out double draw)) {
             return;
         }
@@ -220,9 +266,6 @@ internal static class TelescopeView {
         if(IsActive) {
             text += $"   Draw {FormatPower(draw)}";
         }
-        float width = ImGui.CalcTextSize(text).X;
-        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(),
-            ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - width));
         ImGui.TextColored(in ConsoleStyle.TextMuted, text);
     }
 
@@ -232,6 +275,8 @@ internal static class TelescopeView {
                 "No telescope part on the controlled vehicle.");
             return;
         }
+
+        DrawElectricalReadout();
 
         bool active = IsActive;
         if(ImGui.Button(active ? "Deactivate Telescope" : "Activate Telescope")) {
@@ -274,15 +319,57 @@ internal static class TelescopeView {
             ImGui.EndCombo();
         }
 
-        if(TryGetElectrical(out double charge, out double capacity, out double draw)) {
-            ImGui.Text($"Electrical storage: {FormatEnergy(charge)} / {FormatEnergy(capacity)}");
-            if(active) {
-                ImGui.Text($"Consumption: {FormatPower(draw)}");
+        // // Makes a combo box for selecting the telescope's image orientation.
+        // int telescopeTypeIndex = _telescopeTypeIndex;
+        // if(ImGui.BeginCombo("Image orientation", TelescopeType[telescopeTypeIndex].label)) {
+        //     for(int i = 0; i < TelescopeType.Length; i++) {
+        //         if(ImGui.Selectable(TelescopeType[i].label, i == telescopeTypeIndex)) {
+        //             _telescopeTypeIndex = i;
+        //         }
+        //     }
+        //     ImGui.EndCombo();
+        // }
+
+        // Viewport size multiplier: always drawn so the stored selection applies whenever the
+        // viewport gets made, and resizes it live when it is already open.
+        string SizeLabel(int index) => ViewportSizeMultipliers[index].ToString("0.##", CultureInfo.InvariantCulture) + "x";
+        if(ImGui.BeginCombo("Viewport size", SizeLabel(_viewportSizeIndex))) {
+            for(int i = 0; i < ViewportSizeMultipliers.Length; i++) {
+                if(ImGui.Selectable(SizeLabel(i), i == _viewportSizeIndex) && _viewportSizeIndex != i) {
+                    _viewportSizeIndex = i;
+                    if(ViewportRegistry.TryGetOwned(Owner, out IGameViewport? sizedViewport))
+                        ApplyViewportSize(sizedViewport);
+                }
             }
+            ImGui.EndCombo();
         }
+        // Makes a button to toggle the telescope viewport crosshair using the mod's special button maker
+        if (OhMyStarsWindow.DrawCustomButton("Crosshair", drawCrosshair)) 
+            drawCrosshair = !drawCrosshair;
+        ImGui.SameLine();
+        // Track Stars: hold zero rotation rate relative to the star background (an attitude hold in
+        // the EclBody frame the stars are drawn in). Toggling off restores the previously used
+        // flight computer settings, like the navball star orientation button.
+        if(OhMyStarsWindow.DrawCustomButton("Track Stars", OhMyStarsWindow.IsTrackingStars))
+            OhMyStarsWindow.ToggleTrackStars();
 
         ImGui.Separator();
-        ImGui.TextColored(in ConsoleStyle.TextMuted, "Telescope controls coming soon.");
+        ImGui.NewLine();
+        DrawSelectedObjectReadout();
+    }
+
+    // Live feed of whichever object is currently selected for the window's content tab: the
+    // selected star (Stars), the selected system primary (Multi) or the deep-sky object (Deep Sky).
+    private static void DrawSelectedObjectReadout() {
+        if(OhMyStarsWindow.ContentDisplay == OhMyStarsWindow.WindowDisplay.DeepSky) {
+            DeepSkyView.DrawTelescopeReadout();
+            return;
+        }
+        long selectedId = OhMyStarsWindow.ContentDisplay == OhMyStarsWindow.WindowDisplay.Multi
+            ? MultipleStarView.SelectedPrimaryId ?? OhMyStarsWindow.SelectedOmsId ?? 0
+            : OhMyStarsWindow.SelectedOmsId ?? 0;
+        // Large heading (as the Stars tab draws it) plus the full identifier list.
+        OhMyStarsWindow.DrawStarHeadingAndIdentifiers(selectedId);
     }
 
     // --- telescope viewport overlay -------------------------------------
@@ -313,10 +400,62 @@ internal static class TelescopeView {
         try {
             DrawBoostedStars(drawList, camera, origin);
             StellariumRenderer.DrawOverlaySet(drawList, camera, origin, size, interactive: false);
+            // Crosshair mode runs after the overlay pass so the multi-system / deep-sky pick
+            // targets it uses are the ones just collected in telescope-viewport coordinates.
+            if(drawCrosshair)
+                DrawCrosshairPick(drawList, viewport, camera, origin, size);
         }
         finally {
             StellariumRenderer.OverlayOffsetOverride = null;
             ImDrawListExtensions.PopClipRect(drawList);
+        }
+
+    }
+
+    // Draw the crosshair at the center of the telescope viewport when enabled - the crosshair is
+    // only drawn 25% of the viewport width and height. Whatever the window's content tab picks
+    // with the mouse (stars, multi-system rings, or deep-sky objects / nebula outlines) is
+    // continuously picked at the crosshair center. No name text is drawn here - the background
+    // overlays already draw the selected object's name.
+    private static void DrawCrosshairPick(ImDrawListPtr drawList, IGameViewport viewport, Camera camera, float2 origin, float2 size) {
+        float2 center = origin + size * 0.5f;
+        ImDrawListExtensions.AddLine(drawList, new float2(center.X, center.Y - size.Y * 0.125f), new float2(center.X, center.Y + size.Y * 0.125f), 0xFFFFFFFF);
+        ImDrawListExtensions.AddLine(drawList, new float2(center.X - size.X * 0.125f, center.Y), new float2(center.X + size.X * 0.125f, center.Y), 0xFFFFFFFF);
+
+        switch(OhMyStarsWindow.ContentDisplay) {
+            case OhMyStarsWindow.WindowDisplay.Multi when MultipleStarView.ShowPrimaryRings:
+                if(MultipleStarView.PickPrimary(center) is long primaryId)
+                    OhMyStarsWindow.SetSelectedOmsStar(primaryId);
+                break;
+            case OhMyStarsWindow.WindowDisplay.DeepSky:
+                if(DeepSkyView.PickObject(center) is long objectId)
+                    DeepSkyView.SetSelectedFromPick(objectId);
+                break;
+            default:
+                // Stars tab, or Multi with rings off: regular star picking.
+                PickCenterStar(viewport, camera);
+                break;
+        }
+    }
+
+    // Find the star whose direction has the smallest angular separation from the telescope's forward direction.  This does not use the game's standard star information - it uses the mapped star data information that the mod loads as the reference which uses the same coordinates as the game's stars.
+    // it does NOT use Gamestarspace's loaded star list.
+    // similar to the mouse picker's SkyCulturesRenderer.TryPickStar(camera, center, radius, mouse, PickRadiusPx, out int hip, _canPick)
+    private static void PickCenterStar(IGameViewport viewport, Camera camera) {
+        // center use the vehicle's pointed to direction
+        double3 forward = camera.GetForwardEcl().XYZ;
+        // radius is the distance from the origin to the star sphere used to project catalog stars into screen space.
+        double radius = 6;
+        // the 'mouse value' is the viewport center in viewport-local coordinates (half width / half height).
+        float2 mouse = new float2(viewport.Size.X / 2f, viewport.Size.Y / 2f);
+        // PickRadiusPx is the maximum screen-space distance from the crosshair to a star's projected position.
+        const float PickRadiusPx = 20;
+
+        if(SkyCulturesRenderer.TryPickStarFaster(camera, forward, radius, mouse, PickRadiusPx, viewport, out int omsId, _ => true)) {
+            // if the omsId was successfully picked and not 0 AND it's not already selected, update the selection.
+            if(omsId != 0 && omsId != OhMyStarsWindow.SelectedOmsId) {
+                OhMyStarsWindow.SetSelectedOmsStar(omsId);
+            }
         }
     }
 
@@ -344,6 +483,8 @@ internal static class TelescopeView {
         List<GameStarSpace.LoadedStar> stars = _starCache;
         for(int i = 0; i < stars.Count; i++) {
             GameStarSpace.LoadedStar star = stars[i];
+            // uses the telescopeTypeIndex to determine the image orientation and makes the resulting viewport image that eventually gets made flipped on it's vertical and/or horizontal axis.
+            //var telescopeType = TelescopeType[_telescopeTypeIndex];
             double3 direction = GameStarSpace.Shift(
                 new double3(star.Direction.X, star.Direction.Y, star.Direction.Z),
                 star.InverseParsecs, observerPc, out bool hidden);
@@ -355,11 +496,22 @@ internal static class TelescopeView {
                 continue;
             }
             float2 point = screen + offset;
+            // if(!telescopeType.flipVertical) {
+            //     point.Y = offset.Y * 2 - point.Y;
+            // }
+            // if(!telescopeType.flipHorizontal) {
+            //     point.X = offset.X * 2 - point.X;
+            // }
+
+            // This appropriately scales the dot radius with star.Scale which is what the game's star information uses as the only factor for brightness/size.
             float dotRadius = 0.9f + star.Scale * 0.055f;
+
+            // This adds a faint glow around stars brighter than magnitude 24 by drawing first a circle with a larger radius and low alpha, then drawing the solid star dot on top.
             if(star.Scale > 24) {
-                ImDrawListExtensions.AddCircleFilled(drawList, in point, dotRadius * 2.4f,
+                ImDrawListExtensions.AddCircleFilled(drawList, in point, dotRadius * 2f,
                     new ImColor8(star.R, star.G, star.B, 36), 0);
             }
+            // This actually draws the circle meant for the star
             ImDrawListExtensions.AddCircleFilled(drawList, in point, dotRadius,
                 new ImColor8(star.R, star.G, star.B, 255), 0);
         }

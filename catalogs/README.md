@@ -486,9 +486,9 @@ not certify that a row's RA/Dec was measured by Gaia.
 | `pmra` | Right-ascension proper motion including cos(dec), milliarcseconds/year, as supplied. |
 | `pmdec` | Declination proper motion, milliarcseconds/year. |
 | `pm_src` | Proper-motion provenance. |
-| `vx` | Source equatorial Cartesian X velocity, parsecs/year, as supplied. |
-| `vy` | Source equatorial Cartesian Y velocity, parsecs/year. |
-| `vz` | Source equatorial Cartesian Z velocity, parsecs/year. |
+| `vx` | Source equatorial Cartesian X velocity, km/s, as supplied by AT-HYG (unlike legacy HYG, which used parsecs/year). |
+| `vy` | Source equatorial Cartesian Y velocity, km/s. |
+| `vz` | Source equatorial Cartesian Z velocity, km/s. |
 | `spect` | Source spectral classification, including qualifiers. |
 | `spect_src` | Spectral-classification provenance. |
 
@@ -578,12 +578,34 @@ binding, orbital direction or a mass-weighted barycenter.
 
 ### Visual and Questionable classification
 
-The following WDS/motion rules establish the initial classification. A supported
-ORB6 individual-pair match that can produce a runtime plot curve then promotes
-its Q/V companion to C, overriding optical or discrepant-motion evidence.
-This does not override an identification-uncertain U or a primary role.
+Components are primarily classified by their relative space velocity versus
+the system primary, matching the in-game "rel Vel (km/s)" value: the 3D
+difference of the AT-HYG Cartesian velocities `vx`/`vy`/`vz` (km/s) when both
+stars record all three components, otherwise each star's own tangential
+velocity (4.74047 × pm[arcsec/yr] × its own distance[pc]) differenced per
+axis, plus the radial-velocity term when both stars record `rv`:
 
-For each companion, compute
+- below 10 km/s: **C**, regardless of separation
+- 10-20 km/s within 10 arcseconds rho: **Q** (latest primary-anchored
+  measurement, otherwise the coordinate separation; unknown rho also gives Q)
+- 10-20 km/s outside 10 arcseconds: **V**
+- 20 km/s or more: **V**
+
+Curated famous-system roles and explicit `user-component-reviews.csv` entries
+outrank the velocity rule. Instantaneous velocity differences include orbital
+motion, so this is a heuristic, not a gravitational-binding test.
+
+When the relative velocity cannot be computed (for example WDS-only rows
+without AT-HYG kinematics), the desired types preserved from the user's
+earlier component reviews (`velocity-fallback-reviews.csv`, identity-verified
+per row) apply first, then the WDS/motion rules below establish the
+classification. In every case a supported ORB6 individual-pair match that can
+produce a runtime plot curve then promotes its Q/V companion to C, overriding
+velocity, optical or discrepant-motion evidence. This does not override an
+identification-uncertain U, a primary role, a user review or a curated
+visual companion.
+
+For each unknown-velocity companion, compute
 `sqrt((pmra - primary_pmra)^2 + (pmdec - primary_pmdec)^2)` in mas/year.
 Values **strictly greater than 100 mas/year AND strictly greater than the
 primary's total proper-motion magnitude** give Q when motion is the only

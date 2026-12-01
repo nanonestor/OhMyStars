@@ -20,8 +20,8 @@ internal unsafe static class StellariumRenderer {
     public static bool filterBySpectral = false;
     public static int spectralTypeMask = 0xFF;
     public static float spectralDistanceLightYears = 100f;
-    public static bool showAsterisms = true;
-    public static bool showAsterismNames = true;
+    public static bool showConstellations = true;
+    public static bool showConstellationNames = true;
     public static bool showRaDecGrid = false;
     public static int decSpacingDegrees = 10;
     public static bool showRaMinuteBands = false;
@@ -30,8 +30,8 @@ internal unsafe static class StellariumRenderer {
     public static float iauLineOpacity = 1f;
     public static float3 iauLineColor = new float3(1f, 1f, 1f);
 
-    public static float asterismLineOpacity = 1f;
-    public static float3 asterismLineColor = new float3(1f, 1f, 1f);
+    public static float constellationLineOpacity = 1f;
+    public static float3 constellationLineColor = new float3(1f, 1f, 1f);
 
     // Fine-alignment rotation (degrees) to compensate for any residual offset vs. the game's star field
     public static float alignmentRotationXDegrees = 0f;
@@ -126,10 +126,10 @@ internal unsafe static class StellariumRenderer {
 
         SkyLabelRenderer.Begin(labelOrigin, labelSize);
         SkyMarkingsRenderer.Draw(drawList, camera, center, radius);
-        SkyCulturesRenderer.Draw(drawList, camera, center, radius, showAsterisms, showAsterismNames, showStarNames);
+        SkyCulturesRenderer.Draw(drawList, camera, center, radius, showConstellations, showConstellationNames, showStarNames);
         if(filterBySpectral)
             SkyCulturesRenderer.DrawSpectralTypes(drawList, camera, center, radius, spectralTypeMask, spectralDistanceLightYears);
-        SkyCulturesRenderer.DrawSelectedDropdownStarName(drawList, camera, center, radius);
+        SkyCulturesRenderer.DrawSelectionMarker(drawList, camera, center, radius);
 
         if(showIAUConstellations)
             IAUConstellationsRenderer.Draw(drawList, camera, center, radius);

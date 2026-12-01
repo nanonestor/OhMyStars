@@ -6,9 +6,8 @@ using System.Globalization;
 namespace OhMyStars;
 
 internal static class MultipleStarView {
-    private const string PickerOwner = "MultiPrimary";
-    private const float RingRadius = 8f;
-#if DEBUG
+    internal const float RingRadius = 8f;
+#if OMS_DEV_REVIEWS
     private static readonly float4 DefinitiveTextColor = new(0, 1, 0, 1);
     private static string? _approvalError;
     private static readonly Dictionary<long, ImInputString> ReviewNotes = new();
@@ -48,6 +47,13 @@ internal static class MultipleStarView {
     private static float _panNorth;
     public static bool ShowPrimaryRings;
     public static bool LimitRingsToCenter;
+    // Opt-in identifier filters for the background rings: when either is checked, only systems
+    // carrying the matching identifiers keep their rings; checking both shows both groups and
+    // still excludes everything else. Both unchecked = no identifier filtering.
+    public static bool ShowBurnham;
+    public static bool ShowStruve;
+    private static bool _cachedShowBurnham;
+    private static bool _cachedShowStruve;
     public const float DefaultRingRadiusPercent = 25f;
     public static float RingRadiusPercent = DefaultRingRadiusPercent;
     public static double MagnitudeCutoff = DefaultMagnitudeCutoff;
@@ -55,7 +61,23 @@ internal static class MultipleStarView {
     public static bool ExcludeWdsOnly = false;
     public static bool ExcludeVisual = false;
     public static bool TabVisible;
-    public static bool IsMousePickerActive => StarPicker.IsActiveFor(PickerOwner);
+    // The primary of the system currently shown in the Multi tab, derived from the shared selected star.
+    public static long? SelectedPrimaryId => _selected;
+
+    // Ring pick for the window's unified mouse picker.
+    internal static long? PickPrimary(float2 mouse) =>
+        MultipleStarCatalog.PickNearest(Targets, mouse.X, mouse.Y, RingRadius);
+
+    // True when the system passes the opt-in identifier filters: with neither checked every
+    // system passes; otherwise the system must carry an identifier of a checked group on any
+    // of its members (Burnham: BDS/BU, Struve: STF/STT).
+    private static bool MatchesIdentifierFilters(MultipleStarCatalog.System system) {
+        if(!ShowBurnham && !ShowStruve)
+            return true;
+        if(ShowBurnham && system.Members.Any(star => star["bds"].Length > 0 || star["bu"].Length > 0))
+            return true;
+        return ShowStruve && system.Members.Any(star => star["stf"].Length > 0 || star["stt"].Length > 0);
+    }
 
     private static void Load() {
         _loadingOrbits ??= Task.Run(() => MultipleStarOrbits.Load(ModPaths.Combine("catalogs", "orb6orbits.txt")));
@@ -100,7 +122,7 @@ internal static class MultipleStarView {
         if(_selected == id)
             return;
         _selected = id;
-#if DEBUG
+#if OMS_DEV_REVIEWS
         _approvalError = null;
 #endif
         _layout = null;
@@ -121,12 +143,25 @@ internal static class MultipleStarView {
         ImGui.TextWrapped("The catalog used for OMS is compiled from several different sources - mainly the AT-HYG and WDS (Washington Double Stars) catalogs.  Efforts were made to sort out inconsistencies and which data to keep and use - it's an ongoing effort, so believe some of the stars information with skepticism.  If you find glaring errors or omissions please let the author know!");
     }
 
-    public static void Draw() {
+    // Keeps the shown system in sync with the shared selected star; a selected companion shows
+    // its system too by resolving to the recorded primary. Called from Draw and while the
+    // Telescope tab keeps the Multi background alive.
+    public static void SyncSelection() {
         Load();
+        if(_catalog is null)
+            return;
         long? selection = OhMyStarsWindow.SelectedOmsId;
-        if(_catalog is not null)
-            Select(selection.HasValue && _systems.ContainsKey(selection.Value) ? selection : null);
-#if DEBUG
+        if(selection is long companionId && !_systems.ContainsKey(companionId) &&
+            _catalog.Stars.TryGetValue(companionId, out var companion) &&
+            long.TryParse(companion["primary_oms_id"], NumberStyles.Integer, CultureInfo.InvariantCulture, out long companionPrimaryId) &&
+            _systems.ContainsKey(companionPrimaryId))
+            selection = companionPrimaryId;
+        Select(selection.HasValue && _systems.ContainsKey(selection.Value) ? selection : null);
+    }
+
+    public static void Draw() {
+        SyncSelection();
+#if OMS_DEV_REVIEWS
         if(_selected is long primaryId && _systems.TryGetValue(primaryId, out var reviewSystem) &&
             reviewSystem.Primary.Role == "P" && _catalog is not null) {
             bool approved = _catalog.DefinitivelyCorrectPrimaries.Contains(primaryId);
@@ -217,6 +252,22 @@ internal static class MultipleStarView {
             OhMyStarsWindow.SaveSettings();
         }
         ConsoleWidgets.EndRow();
+        bool showBurnham = ShowBurnham;
+        if(ImGui.Checkbox("Show Burnham", ref showBurnham)) {
+            ShowBurnham = showBurnham;
+            Targets.Clear();
+            OhMyStarsWindow.SaveSettings();
+        }
+        if(ImGui.IsItemHovered())
+            ConsoleWidgets.Tooltip("Shows only systems with a Burnham identifier (BDS or BU), excluding all others. Checking both identifier filters shows both groups.");
+        bool showStruve = ShowStruve;
+        if(ImGui.Checkbox("Show F. Struve / O. Struve", ref showStruve)) {
+            ShowStruve = showStruve;
+            Targets.Clear();
+            OhMyStarsWindow.SaveSettings();
+        }
+        if(ImGui.IsItemHovered())
+            ConsoleWidgets.Tooltip("Shows only systems with an F. Struve (STF) or O. Struve (STT) identifier, excluding all others. Checking both identifier filters shows both groups.");
         bool excludeWdsOnly = ExcludeWdsOnly;
         if(ImGui.Checkbox("Exclude WDS-only entries", ref excludeWdsOnly)) {
             ExcludeWdsOnly = excludeWdsOnly;
@@ -245,11 +296,6 @@ internal static class MultipleStarView {
     }
 
     private static void DrawSystem() {
-        if(!ShowPrimaryRings) {
-            OhMyStarsWindow.KeepStarMousePicker();
-        } else {
-            KeepPrimaryMousePicker();
-        }
         if(!_selected.HasValue || !_systems.TryGetValue(_selected.Value, out var system)) {
             if(OhMyStarsWindow.SelectedOmsId is long id && _catalog!.Stars.TryGetValue(id, out var star)) {
                 DrawStarHeading(star);
@@ -284,23 +330,6 @@ internal static class MultipleStarView {
         DrawComponents(system);
     }
 
-    private static void KeepPrimaryMousePicker() {
-        if(StarsEditWindow.VanillaMode) {
-            if(StarPicker.IsActiveFor(PickerOwner))
-                StarPicker.Cancel();
-        } else if(OhMyStarsWindow.MousePointerEnabled &&
-            (!StarPicker.Active || IsMousePickerActive || StarPicker.IsActiveFor("StarsMouse"))) {
-            if(!IsMousePickerActive)
-                StarPicker.StartCustom(PickerOwner,
-                    mouse => MultipleStarCatalog.PickNearest(Targets, mouse.X, mouse.Y, RingRadius),
-                    id => {
-                        Select(id);
-                        OhMyStarsWindow.SetSelectedOmsStar(id);
-                    });
-            StarPicker.KeepAlive(PickerOwner);
-        }
-    }
-
     private static void DrawStarHeading(MultipleStarCatalog.Star star) {
         ImGui.PushFont(ImGui.GetFont(), ImGui.GetFontSize() * 1.3f);
         DrawFields(StarDesignations.PrimaryHeading(star, OhMyStarsWindow.SupportsStruveSymbols));
@@ -318,10 +347,10 @@ internal static class MultipleStarView {
     private static void DrawComponents(MultipleStarCatalog.System system) {
         string rho = ImGui.GetFont().IsGlyphInFont(0x03c1) ? "\u03c1" : "rho";
         string theta = ImGui.GetFont().IsGlyphInFont(0x03b8) ? "\u03b8" : "theta";
-        string[] headers = ["Component / Rel", "App Mag",
+        string[] headers = ["Star / Rel", "App Mag",
             rho == "rho" ? "rho" : $"{rho} rho",
             theta == "theta" ? "Theta" : $"{theta} Theta",
-            "rel PM", "Spectral", "Abs Mag"];
+            "rel-V km/s", "Spectral", "Abs Mag"];
         var eligibleMembers = system.Members.Where(star => MultipleStarCatalog.IsEntryVisible(star, ExcludeWdsOnly, ExcludeVisual)).ToArray();
         var unlisted = eligibleMembers.Where(star => MultipleStarCatalog.HasNoPositionData(star, system)).ToArray();
         var members = eligibleMembers.OrderBy(star => MultipleStarCatalog.HasNoPositionData(star, system))
@@ -335,7 +364,10 @@ internal static class MultipleStarView {
                     ? magnitude.ToString("F2", CultureInfo.InvariantCulture) : "",
                 MeasurementField("", star["rho_arcsec"]),
                 MeasurementField("", star["theta_deg"]),
-                MultipleStarCatalog.RelativeProperMotionMagnitude(star, system.Primary)?.ToString("0.###", CultureInfo.InvariantCulture) ?? "U",
+                // The primary is the star everything is compared to, so its relative velocity is
+                // left blank rather than shown as unknown.
+                star.Id == system.Primary.Id ? "" :
+                    MultipleStarCatalog.RelativeProperMotionMagnitude(star, system.Primary)?.ToString("0.###", CultureInfo.InvariantCulture) ?? "U",
                 Field("", star["spect"]),
                 star.Number("absmag") is double absoluteMagnitude
                     ? absoluteMagnitude.ToString("F2", CultureInfo.InvariantCulture) : ""
@@ -348,7 +380,7 @@ internal static class MultipleStarView {
         foreach(string[] row in rows)
             for(int column = 0; column < row.Length; column++)
                 widths[column] = Math.Max(widths[column], ImGui.CalcTextSize(row[column]).X);
-#if DEBUG
+#if OMS_DEV_REVIEWS
         float reviewWidth = ImGui.CalcTextSize("C - Companion").X + ImGui.GetFrameHeight() * 2 +
             ImGui.GetStyle().FramePadding.X * 2 + ImGui.GetStyle().ItemSpacing.X * 2;
         float componentTextWidth = widths[0];
@@ -395,11 +427,11 @@ internal static class MultipleStarView {
                     if(!first)
                         ImGui.SameLine();
                     ImGui.SetCursorPosX(x);
-#if DEBUG
+#if OMS_DEV_REVIEWS
                     ImGui.AlignTextToFramePadding();
 #endif
                     ImGui.Text(row[column]);
-#if DEBUG
+#if OMS_DEV_REVIEWS
                     if(column == 0) {
                         ImGui.SameLine();
                         ImGui.SetCursorPosX(x + componentTextWidth + ImGui.GetStyle().ItemSpacing.X);
@@ -411,7 +443,7 @@ internal static class MultipleStarView {
                 if(widths[column] > 0)
                     x += widths[column] + spacing;
             }
-#if DEBUG
+#if OMS_DEV_REVIEWS
             DrawComponentReviewNotes(system, star, startX);
 #endif
         }
@@ -420,13 +452,13 @@ internal static class MultipleStarView {
         ImGui.Separator();
         ImGui.Text($"{(rho == "rho" ? "" : rho + " / ")}rho:  angular separation (arcseconds)");
         ImGui.Text($"{(theta == "theta" ? "" : theta + " / ")}theta: position angle (deg)");
-        ImGui.Text("rel PM: relative proper motion (mas/year); magnitude of both axes, or the available axis; U = undetermined");
+        ImGui.Text("U = Unknown relative velocity");
         if(members.Any(star => star.IsWdsPosition))
             ImGui.Text("* = WDS only sourced entry");
         DrawPlot(system);
     }
 
-#if DEBUG
+#if OMS_DEV_REVIEWS
     private static bool SaveComponentReview(MultipleStarCatalog.System system, MultipleStarCatalog.Star star,
         string desiredType, string notes) {
         try {
@@ -685,13 +717,17 @@ internal static class MultipleStarView {
             _cachedExcludeWdsOnly = ExcludeWdsOnly;
             _cachedExcludeVisual = ExcludeVisual;
         }
-        if(componentCutoffChanged || _cachedPrimaryCutoff != MagnitudeCutoff) {
+        if(componentCutoffChanged || _cachedPrimaryCutoff != MagnitudeCutoff ||
+            _cachedShowBurnham != ShowBurnham || _cachedShowStruve != ShowStruve) {
             EligibleMarkers.Clear();
             foreach(var marker in Markers)
                 if(MultipleStarCatalog.IsWithinMagnitudeCutoff(marker.Magnitude, MagnitudeCutoff) &&
-                    SystemsWithEligibleCompanions.Contains(marker.Id))
+                    SystemsWithEligibleCompanions.Contains(marker.Id) &&
+                    MatchesIdentifierFilters(_systems[marker.Id]))
                     EligibleMarkers.Add(marker);
             _cachedPrimaryCutoff = MagnitudeCutoff;
+            _cachedShowBurnham = ShowBurnham;
+            _cachedShowStruve = ShowStruve;
         }
         double3 observer = GameStarSpace.GetObserverPc(camera);
         ImGuiViewport* viewport = ImGui.GetMainViewport();
@@ -716,13 +752,14 @@ internal static class MultipleStarView {
                 screenCenter.X, screenCenter.Y, viewportSize.Y, RingRadiusPercent))
                 continue;
             Targets.Add(new(id, screen.X, screen.Y));
+            // The shared selection marker draws the selected system's highlight (ring or arrow).
+            if(_selected == id)
+                continue;
             ImColor8 color = new(120, 200, 255, 190);
-#if DEBUG
+#if OMS_DEV_REVIEWS
             if(_catalog.DefinitivelyCorrectPrimaries.Contains(id))
                 color = new(0, 255, 0, 255);
 #endif
-            if(_selected == id)
-                color = new(255, 255, 0, 255);
             ImDrawListExtensions.AddCircle(draw, screen, RingRadius, new ImColor8(0, 0, 0, 180), 0, 3f);
             ImDrawListExtensions.AddCircle(draw, screen, RingRadius, color, 0, 1f);
         }

@@ -1,5 +1,8 @@
 # Session handoff - 2026-10-20
 
+> HISTORICAL. Current project notes live in
+> [.github/copilot-instructions.md](../.github/copilot-instructions.md).
+
 ## FINAL UPDATE - 23:25 local (supersedes earlier snapshot below)
 
 User is preparing the current build and will commit/push themselves. No commit,

@@ -2,6 +2,7 @@ using Brutal.ImGuiApi;
 using Brutal.ImGuiApi.Extensions;
 using Brutal.Logging;
 using Brutal.Numerics;
+using HarmonyLib;
 using KSA;
 using System.Globalization;
 using ImGui = Brutal.ImGuiApi.ImGui;
@@ -11,7 +12,7 @@ namespace OhMyStars;
 internal static class OhMyStarsWindow {
     private const string SettingsFileName = "settings.ini";
 
-    private enum WindowDisplay {
+    internal enum WindowDisplay {
         Settings,
         Information,
         SpectrumLegend,
@@ -36,19 +37,21 @@ internal static class OhMyStarsWindow {
         public const int SpectralTypeMask = 0xFF;
         public const float SpectralDistanceLightYears = 100f;
         public const bool ShowIAUConstellations = false;
-        public const bool ShowAsterisms = true;
-        public const bool ShowAsterismNames = true;
+        public const bool ShowConstellations = true;
+        public const bool ShowConstellationNames = true;
         public const bool ShowNavballMarker = false;
         public const bool ShowNavballMarkerLabel = true;
         public const bool ShowRaDecGrid = false;
+        // Draw Arrow is the default selection highlight style.
+        public const bool SelectionMarkerArrow = true;
         public const int DecSpacingDegrees = 10;
         public const bool ShowRaMinuteBands = false;
         public const float GridLineThickness = 1f;
         public const WindowDisplay Tab = WindowDisplay.Settings;
         public const float IAULineOpacity = 0.4f;
         public static readonly float3 IAULineColor = new float3(1f, 1f, 1f);
-        public const float AsterismLineOpacity = 0.4f;
-        public static readonly float3 AsterismLineColor = new float3(0f, 0f, 1f);
+        public const float ConstellationLineOpacity = 0.4f;
+        public static readonly float3 ConstellationLineColor = new float3(0f, 0f, 1f);
         public const float AlignmentRotationXDegrees = 0f;
         public const float AlignmentRotationYDegrees = 0f;
         public const float AlignmentRotationZDegrees = 0f;
@@ -61,7 +64,7 @@ internal static class OhMyStarsWindow {
 
     private static bool _skyCultureExpanded = false;
     private static bool _spectralFilterExpanded = false;
-    private static bool _asterismsExpanded = false;
+    private static bool _constellationsExpanded = false;
     private static bool _iauConstellationsExpanded = false;
     private static bool _raDecGridExpanded = false;
     private static bool _starPointerExpanded = false;
@@ -71,10 +74,9 @@ internal static class OhMyStarsWindow {
     private static StarSelectionMode _starSelectionMode = StarSelectionMode.All;
     private static string? _selectedConstellationId;
 
-    // The star currently picked from the Proper/Bayer dropdowns, so its name can be drawn on the
-    // star itself in the 3D view - only set while one of those modes has a live selection.
-    private static int _dropdownLabelHip;
-    private static string _dropdownLabelName = string.Empty;
+    // True while the Stars (Information) tab is the one being drawn this frame, mirroring
+    // MultipleStarView.TabVisible / DeepSkyView.TabVisible for the shared selection marker.
+    public static bool InformationTabVisible { get; private set; }
 
     // Text filters for the Proper/Bayer "Star" combo boxes - an empty filter shows every result.
     private static readonly ImInputString _properSearchBuffer = new ImInputString(256);
@@ -101,11 +103,25 @@ internal static class OhMyStarsWindow {
     }
     private static bool _disableMouseClicking;
     public static bool MousePointerEnabled => !_disableMouseClicking;
-    private const string MousePickerOwner = "StarsMouse";
+    private const string MousePickerOwner = "OhMyStars";
+    internal static bool IsWindowPickerActive => StarPicker.IsActiveFor(MousePickerOwner);
+    // Draw Arrow marker style for the background selection highlight; false = Simple (name text).
+    public static bool SelectionMarkerArrow;
+
+    // The last content tab (Stars / Multi / Deep Sky) that was open. The Telescope tab keeps this
+    // tab's background overlays, mouse picking, selection and crosshair picking alive.
+    private static WindowDisplay _lastContentTab = WindowDisplay.Information;
+
+    // The content tab whose picking and selection currently apply: the open tab when it is one of
+    // the three content tabs, otherwise the last one that was open.
+    internal static WindowDisplay ContentDisplay =>
+        _display is WindowDisplay.Information or WindowDisplay.Multi or WindowDisplay.DeepSky
+            ? _display : _lastContentTab;
+    // What a mouse click selects, decided by the visible tab (and the Multi rings toggle).
+    private enum MousePickKind { None, Star, MultiRing, DeepSky }
+    private static MousePickKind _activePickKind;
     public static void SetSelectedOmsStar(long id) {
         SelectedOmsId = id;
-        _dropdownLabelHip = 0;
-        _dropdownLabelName = string.Empty;
     }
     private static bool _showStarPointer;
     private static float2 _windowPosition;
@@ -146,6 +162,7 @@ internal static class OhMyStarsWindow {
         public required VehicleReferenceFrame AttitudeFrame;
         public required FlightComputerAttitudeTrackTarget AttitudeTrackTarget;
         public required double3 CustomAttitudeTarget;
+        public required VehicleReferenceFrame NavballFrame;
     }
 
     private static readonly float2 DefaultWindowSize = new float2(860f, 1000f);
@@ -162,8 +179,51 @@ internal static class OhMyStarsWindow {
 
     private static void SuspendMousePicker() {
         DeepSkyView.FlushPendingSettings(force: true);
-        if(StarPicker.IsActiveFor(MousePickerOwner) || MultipleStarView.IsMousePickerActive || DeepSkyView.IsMousePickerActive)
+        if(StarPicker.IsActiveFor(MousePickerOwner))
             StarPicker.Cancel();
+        _activePickKind = MousePickKind.None;
+    }
+
+    // The single mouse-picking session for the whole window. The content tab decides what a click
+    // selects: a catalog star (Stars tab, or Multi with rings off), a multi-system ring, or a
+    // deep-sky object. The Telescope tab keeps the last content tab's picking alive. Selection is
+    // held centrally (SelectedOmsId / DeepSkyView's entry), and the session restarts whenever the
+    // pick kind changes.
+    private static void KeepMousePicker() {
+        WindowDisplay content = _display switch {
+            WindowDisplay.Information or WindowDisplay.Multi or WindowDisplay.DeepSky => _display,
+            WindowDisplay.Telescope => _lastContentTab,
+            _ => WindowDisplay.Settings, // no picking
+        };
+        MousePickKind kind = content switch {
+            WindowDisplay.Information => MousePickKind.Star,
+            WindowDisplay.Multi => MultipleStarView.ShowPrimaryRings ? MousePickKind.MultiRing : MousePickKind.Star,
+            WindowDisplay.DeepSky => MousePickKind.DeepSky,
+            _ => MousePickKind.None,
+        };
+        if(kind == MousePickKind.None || !MousePointerEnabled || StarsEditWindow.VanillaMode) {
+            SuspendMousePicker();
+            return;
+        }
+        // Another UI (the Stars Editor's sky-culture picker) owns picking; don't steal its session.
+        if(StarPicker.Active && !IsWindowPickerActive)
+            return;
+        if(!IsWindowPickerActive || _activePickKind != kind) {
+            switch(kind) {
+                case MousePickKind.Star:
+                    StarPicker.Start(MousePickerOwner, hip => SetSelectedOmsStar(hip),
+                        id => OmsCatalog.Value.Stars.TryGetValue(id, out var entry) && !entry.IsSystemCompanion);
+                    break;
+                case MousePickKind.MultiRing:
+                    StarPicker.StartCustom(MousePickerOwner, MultipleStarView.PickPrimary, SetSelectedOmsStar);
+                    break;
+                case MousePickKind.DeepSky:
+                    StarPicker.StartCustom(MousePickerOwner, DeepSkyView.PickObject, DeepSkyView.SetSelectedFromPick);
+                    break;
+            }
+            _activePickKind = kind;
+        }
+        StarPicker.KeepAlive(MousePickerOwner);
     }
 
     // Open/closed state last written to settings.ini; ImGui's imgui.ini only keeps position/size, not visibility.
@@ -202,6 +262,8 @@ internal static class OhMyStarsWindow {
             ? Math.Clamp(ringRadiusPercent, 0f, 50f) : MultipleStarView.DefaultRingRadiusPercent;
         MultipleStarView.ExcludeWdsOnly = ReadBool(values, "MultipleExcludeWdsOnly", false);
         MultipleStarView.ExcludeVisual = ReadBool(values, "MultipleExcludeVisual", false);
+        MultipleStarView.ShowBurnham = ReadBool(values, "MultipleShowBurnham", false);
+        MultipleStarView.ShowStruve = ReadBool(values, "MultipleShowStruve", false);
         float multipleMagnitudeCutoff = ReadFloat(values, "MultipleMagnitudeCutoff", (float)MultipleStarView.DefaultMagnitudeCutoff);
         MultipleStarView.MagnitudeCutoff = float.IsFinite(multipleMagnitudeCutoff)
             ? Math.Round(Math.Clamp(multipleMagnitudeCutoff, MultipleStarView.MinMagnitudeCutoff, MultipleStarView.MaxMagnitudeCutoff), 2)
@@ -219,11 +281,14 @@ internal static class OhMyStarsWindow {
             ? Math.Clamp(spectralDistance, 0f, 1_000_000f)
             : Defaults.SpectralDistanceLightYears;
         StellariumRenderer.showIAUConstellations = ReadBool(values, "ShowIAUConstellations", Defaults.ShowIAUConstellations);
-        StellariumRenderer.showAsterisms = ReadBool(values, "ShowAsterisms", Defaults.ShowAsterisms);
-        StellariumRenderer.showAsterismNames = ReadBool(values, "ShowAsterismNames", Defaults.ShowAsterismNames);
+        StellariumRenderer.showConstellations = ReadBool(values, "ShowConstellations",
+            ReadBool(values, "ShowAsterisms", Defaults.ShowConstellations));
+        StellariumRenderer.showConstellationNames = ReadBool(values, "ShowConstellationNames",
+            ReadBool(values, "ShowAsterismNames", Defaults.ShowConstellationNames));
         NavballMarkerRenderer.showNavballMarker = ReadBool(values, "ShowNavballMarker", Defaults.ShowNavballMarker);
         NavballMarkerRenderer.showMarkerLabel = ReadBool(values, "ShowNavballMarkerLabel", Defaults.ShowNavballMarkerLabel);
         StellariumRenderer.showRaDecGrid = ReadBool(values, "ShowRaDecGrid", Defaults.ShowRaDecGrid);
+        SelectionMarkerArrow = ReadBool(values, "SelectionMarkerArrow", Defaults.SelectionMarkerArrow);
         int decSpacing = ReadInt(values, "DecSpacingDegrees", Defaults.DecSpacingDegrees);
         StellariumRenderer.decSpacingDegrees = decSpacing is 1 or 5 ? decSpacing : Defaults.DecSpacingDegrees;
         StellariumRenderer.showRaMinuteBands = ReadBool(values, "ShowRaMinuteBands", Defaults.ShowRaMinuteBands);
@@ -237,11 +302,13 @@ internal static class OhMyStarsWindow {
             ReadFloat(values, "IAULineColorG", Defaults.IAULineColor.Y),
             ReadFloat(values, "IAULineColorB", Defaults.IAULineColor.Z));
 
-        StellariumRenderer.asterismLineOpacity = ReadFloat(values, "AsterismLineOpacity", Defaults.AsterismLineOpacity);
-        StellariumRenderer.asterismLineColor = new float3(
-            ReadFloat(values, "AsterismLineColorR", Defaults.AsterismLineColor.X),
-            ReadFloat(values, "AsterismLineColorG", Defaults.AsterismLineColor.Y),
-            ReadFloat(values, "AsterismLineColorB", Defaults.AsterismLineColor.Z));
+        // Settings written before the asterism -> constellation rename fall back to the old keys.
+        StellariumRenderer.constellationLineOpacity = ReadFloat(values, "ConstellationLineOpacity",
+            ReadFloat(values, "AsterismLineOpacity", Defaults.ConstellationLineOpacity));
+        StellariumRenderer.constellationLineColor = new float3(
+            ReadFloat(values, "ConstellationLineColorR", ReadFloat(values, "AsterismLineColorR", Defaults.ConstellationLineColor.X)),
+            ReadFloat(values, "ConstellationLineColorG", ReadFloat(values, "AsterismLineColorG", Defaults.ConstellationLineColor.Y)),
+            ReadFloat(values, "ConstellationLineColorB", ReadFloat(values, "AsterismLineColorB", Defaults.ConstellationLineColor.Z)));
 
         StellariumRenderer.alignmentRotationXDegrees = ReadFloat(values, "AlignmentRotationXDegrees", Defaults.AlignmentRotationXDegrees);
         StellariumRenderer.alignmentRotationYDegrees = ReadFloat(values, "AlignmentRotationYDegrees", Defaults.AlignmentRotationYDegrees);
@@ -274,15 +341,18 @@ internal static class OhMyStarsWindow {
             $"MultipleComponentMagnitudeCutoff={MultipleStarView.ComponentMagnitudeCutoff.ToString(CultureInfo.InvariantCulture)}",
             $"MultipleExcludeWdsOnly={MultipleStarView.ExcludeWdsOnly.ToString(CultureInfo.InvariantCulture)}",
             $"MultipleExcludeVisual={MultipleStarView.ExcludeVisual.ToString(CultureInfo.InvariantCulture)}",
+            $"MultipleShowBurnham={MultipleStarView.ShowBurnham.ToString(CultureInfo.InvariantCulture)}",
+            $"MultipleShowStruve={MultipleStarView.ShowStruve.ToString(CultureInfo.InvariantCulture)}",
             $"FilterBySpectral={StellariumRenderer.filterBySpectral.ToString(CultureInfo.InvariantCulture)}",
             $"SpectralTypeMask={StellariumRenderer.spectralTypeMask.ToString(CultureInfo.InvariantCulture)}",
             $"SpectralDistanceLightYears={StellariumRenderer.spectralDistanceLightYears.ToString(CultureInfo.InvariantCulture)}",
             $"ShowIAUConstellations={StellariumRenderer.showIAUConstellations.ToString(CultureInfo.InvariantCulture)}",
-            $"ShowAsterisms={StellariumRenderer.showAsterisms.ToString(CultureInfo.InvariantCulture)}",
-            $"ShowAsterismNames={StellariumRenderer.showAsterismNames.ToString(CultureInfo.InvariantCulture)}",
+            $"ShowConstellations={StellariumRenderer.showConstellations.ToString(CultureInfo.InvariantCulture)}",
+            $"ShowConstellationNames={StellariumRenderer.showConstellationNames.ToString(CultureInfo.InvariantCulture)}",
             $"ShowNavballMarker={NavballMarkerRenderer.showNavballMarker.ToString(CultureInfo.InvariantCulture)}",
             $"ShowNavballMarkerLabel={NavballMarkerRenderer.showMarkerLabel.ToString(CultureInfo.InvariantCulture)}",
             $"ShowRaDecGrid={StellariumRenderer.showRaDecGrid.ToString(CultureInfo.InvariantCulture)}",
+            $"SelectionMarkerArrow={SelectionMarkerArrow.ToString(CultureInfo.InvariantCulture)}",
             $"DecSpacingDegrees={StellariumRenderer.decSpacingDegrees.ToString(CultureInfo.InvariantCulture)}",
             $"ShowRaMinuteBands={StellariumRenderer.showRaMinuteBands.ToString(CultureInfo.InvariantCulture)}",
             $"GridLineThickness={StellariumRenderer.gridLineThickness.ToString(CultureInfo.InvariantCulture)}",
@@ -290,10 +360,10 @@ internal static class OhMyStarsWindow {
             $"IAULineColorR={StellariumRenderer.iauLineColor.X.ToString(CultureInfo.InvariantCulture)}",
             $"IAULineColorG={StellariumRenderer.iauLineColor.Y.ToString(CultureInfo.InvariantCulture)}",
             $"IAULineColorB={StellariumRenderer.iauLineColor.Z.ToString(CultureInfo.InvariantCulture)}",
-            $"AsterismLineOpacity={StellariumRenderer.asterismLineOpacity.ToString(CultureInfo.InvariantCulture)}",
-            $"AsterismLineColorR={StellariumRenderer.asterismLineColor.X.ToString(CultureInfo.InvariantCulture)}",
-            $"AsterismLineColorG={StellariumRenderer.asterismLineColor.Y.ToString(CultureInfo.InvariantCulture)}",
-            $"AsterismLineColorB={StellariumRenderer.asterismLineColor.Z.ToString(CultureInfo.InvariantCulture)}",
+            $"ConstellationLineOpacity={StellariumRenderer.constellationLineOpacity.ToString(CultureInfo.InvariantCulture)}",
+            $"ConstellationLineColorR={StellariumRenderer.constellationLineColor.X.ToString(CultureInfo.InvariantCulture)}",
+            $"ConstellationLineColorG={StellariumRenderer.constellationLineColor.Y.ToString(CultureInfo.InvariantCulture)}",
+            $"ConstellationLineColorB={StellariumRenderer.constellationLineColor.Z.ToString(CultureInfo.InvariantCulture)}",
             $"AlignmentRotationXDegrees={StellariumRenderer.alignmentRotationXDegrees.ToString(CultureInfo.InvariantCulture)}",
             $"AlignmentRotationYDegrees={StellariumRenderer.alignmentRotationYDegrees.ToString(CultureInfo.InvariantCulture)}",
             $"AlignmentRotationZDegrees={StellariumRenderer.alignmentRotationZDegrees.ToString(CultureInfo.InvariantCulture)}",
@@ -318,23 +388,26 @@ internal static class OhMyStarsWindow {
         MultipleStarView.ComponentMagnitudeCutoff = MultipleStarView.DefaultComponentMagnitudeCutoff;
         MultipleStarView.ExcludeWdsOnly = false;
         MultipleStarView.ExcludeVisual = false;
+        MultipleStarView.ShowBurnham = false;
+        MultipleStarView.ShowStruve = false;
         StellariumRenderer.showIAUConstellations = Defaults.ShowIAUConstellations;
         StellariumRenderer.filterBySpectral = Defaults.FilterBySpectral;
         StellariumRenderer.spectralTypeMask = Defaults.SpectralTypeMask;
         StellariumRenderer.spectralDistanceLightYears = Defaults.SpectralDistanceLightYears;
-        StellariumRenderer.showAsterisms = Defaults.ShowAsterisms;
-        StellariumRenderer.showAsterismNames = Defaults.ShowAsterismNames;
+        StellariumRenderer.showConstellations = Defaults.ShowConstellations;
+        StellariumRenderer.showConstellationNames = Defaults.ShowConstellationNames;
         NavballMarkerRenderer.showNavballMarker = Defaults.ShowNavballMarker;
         NavballMarkerRenderer.showMarkerLabel = Defaults.ShowNavballMarkerLabel;
         StellariumRenderer.showRaDecGrid = Defaults.ShowRaDecGrid;
+        SelectionMarkerArrow = Defaults.SelectionMarkerArrow;
         StellariumRenderer.decSpacingDegrees = Defaults.DecSpacingDegrees;
         StellariumRenderer.showRaMinuteBands = Defaults.ShowRaMinuteBands;
         StellariumRenderer.gridLineThickness = Defaults.GridLineThickness;
         _display = Defaults.Tab;
         StellariumRenderer.iauLineOpacity = Defaults.IAULineOpacity;
         StellariumRenderer.iauLineColor = Defaults.IAULineColor;
-        StellariumRenderer.asterismLineOpacity = Defaults.AsterismLineOpacity;
-        StellariumRenderer.asterismLineColor = Defaults.AsterismLineColor;
+        StellariumRenderer.constellationLineOpacity = Defaults.ConstellationLineOpacity;
+        StellariumRenderer.constellationLineColor = Defaults.ConstellationLineColor;
         StellariumRenderer.alignmentRotationXDegrees = Defaults.AlignmentRotationXDegrees;
         StellariumRenderer.alignmentRotationYDegrees = Defaults.AlignmentRotationYDegrees;
         StellariumRenderer.alignmentRotationZDegrees = Defaults.AlignmentRotationZDegrees;
@@ -349,6 +422,7 @@ internal static class OhMyStarsWindow {
         DeepSkyView.FlushPendingSettings();
         MultipleStarView.TabVisible = false;
         DeepSkyView.TabVisible = false;
+        InformationTabVisible = false;
         if(!_showWindow) {
             SuspendMousePicker();
             return;
@@ -370,23 +444,19 @@ internal static class OhMyStarsWindow {
 
         ConsoleStyle.PushWidgetStyle();
 
-        // Top bar line 1: utility toggles (left), telescope electrical readout (right).
-        if(DrawTopBarToggle("Star Pointer", _showStarPointer))
+        // Top bar line 1: Settings tab button first, then utility toggles.
+        DrawTabButton("Settings", WindowDisplay.Settings);
+        ImGui.SameLine();
+        if(DrawCustomButton("Star Pointer", _showStarPointer))
             _showStarPointer = !_showStarPointer;
         ImGui.SameLine();
-        if(DrawTopBarToggle("Disable Mouse Clicking", _disableMouseClicking)) {
+        if(DrawCustomButton("Disable Mouse Clicking", _disableMouseClicking)) {
             _disableMouseClicking = !_disableMouseClicking;
             if(!MousePointerEnabled)
                 SuspendMousePicker();
         }
-        if(TelescopeView.TelescopePresent) {
-            ImGui.SameLine();
-            TelescopeView.DrawWindowStatus();
-        }
 
         // Top bar line 2: tab buttons.
-        DrawTabButton("Settings", WindowDisplay.Settings);
-        ImGui.SameLine();
         DrawTabButton("Stars", WindowDisplay.Information);
         ImGui.SameLine();
         DrawTabButton("Multi", WindowDisplay.Multi);
@@ -395,12 +465,23 @@ internal static class OhMyStarsWindow {
         if(TelescopeView.TelescopePresent) {
             ImGui.SameLine();
             DrawTabButton("Telescope", WindowDisplay.Telescope);
+            // While the telescope tab is open, show which content mode it is mirroring.
+            if(_display == WindowDisplay.Telescope) {
+                ImGui.SameLine();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(in ConsoleStyle.TextMuted, _lastContentTab switch {
+                    WindowDisplay.Multi => "< Multi Mode",
+                    WindowDisplay.DeepSky => "< Deep Sky Mode",
+                    _ => "< Star Mode",
+                });
+            }
         }
         else if(_display == WindowDisplay.Telescope) {
             _display = WindowDisplay.Settings;
         }
-        if(_display is not (WindowDisplay.Information or WindowDisplay.Multi or WindowDisplay.DeepSky) || StarsEditWindow.VanillaMode)
-            SuspendMousePicker();
+        if(_display is WindowDisplay.Information or WindowDisplay.Multi or WindowDisplay.DeepSky)
+            _lastContentTab = _display;
+        KeepMousePicker();
         DrawThickSeparator();
 
         if(StarsEditWindow.VanillaMode) {
@@ -430,12 +511,27 @@ internal static class OhMyStarsWindow {
             return;
         }
         if(_display == WindowDisplay.Telescope) {
+            // Keep the last content tab's background overlays and selection alive behind the
+            // telescope view, so its picking, highlights and names continue working.
+            switch(_lastContentTab) {
+                case WindowDisplay.Multi:
+                    MultipleStarView.TabVisible = true;
+                    MultipleStarView.SyncSelection();
+                    break;
+                case WindowDisplay.DeepSky:
+                    DeepSkyView.TabVisible = true;
+                    break;
+                default:
+                    InformationTabVisible = true;
+                    break;
+            }
             TelescopeView.Draw();
             ConsoleStyle.PopWidgetStyle();
             ImGui.End();
             return;
         }
         if(_display == WindowDisplay.Information) {
+            InformationTabVisible = true;
             DrawInformation();
             ConsoleStyle.PopWidgetStyle();
             ImGui.End();
@@ -458,34 +554,34 @@ internal static class OhMyStarsWindow {
         // Now instead we're going to make thes settings as buttons rather than checkboxes.  For now repurpose drawtopbartoggle
         // indents the following toggle two spaces
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.CalcTextSize("  ").X);
-        if(DrawTopBarToggle("Show Star Names", showStarNamesTop)) {
+        if(DrawCustomButton("Show Star Names", showStarNamesTop)) {
             StellariumRenderer.showStarNames = !showStarNamesTop;
             SaveSettings();
         }
 
-        // bool showAsterismNamesTop = StellariumRenderer.showAsterismNames;
+        // bool showConstellationNamesTop = StellariumRenderer.showConstellationNames;
         // ConsoleWidgets.BeginRow("Show Constellation Names");
-        // if(ConsoleWidgets.Checkbox("ShowNames", ref showAsterismNamesTop, pending: false)) {
-        //     StellariumRenderer.showAsterismNames = showAsterismNamesTop;
+        // if(ConsoleWidgets.Checkbox("ShowNames", ref showConstellationNamesTop, pending: false)) {
+        //     StellariumRenderer.showConstellationNames = showConstellationNamesTop;
         //     SaveSettings();
         // }
         // ConsoleWidgets.EndRow();
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.CalcTextSize("  ").X);
-        if(DrawTopBarToggle("Show Constellation Names", StellariumRenderer.showAsterismNames)) {
-            StellariumRenderer.showAsterismNames = !StellariumRenderer.showAsterismNames;
+        if(DrawCustomButton("Show Constellation Names", StellariumRenderer.showConstellationNames)) {
+            StellariumRenderer.showConstellationNames = !StellariumRenderer.showConstellationNames;
             SaveSettings();
         }
 
-        // bool showAsterismsTop = StellariumRenderer.showAsterisms;
-        // ConsoleWidgets.BeginRow("Show Asterisms");
-        // if(ConsoleWidgets.Checkbox("ShowAsterisms", ref showAsterismsTop, pending: false)) {
-        //     StellariumRenderer.showAsterisms = showAsterismsTop;
+        // bool showConstellationsTop = StellariumRenderer.showConstellations;
+        // ConsoleWidgets.BeginRow("Show Constellations");
+        // if(ConsoleWidgets.Checkbox("ShowConstellations", ref showConstellationsTop, pending: false)) {
+        //     StellariumRenderer.showConstellations = showConstellationsTop;
         //     SaveSettings();
         // }
         // ConsoleWidgets.EndRow();
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.CalcTextSize("  ").X);
-        if(DrawTopBarToggle("Show Asterisms", StellariumRenderer.showAsterisms)) {
-            StellariumRenderer.showAsterisms = !StellariumRenderer.showAsterisms;
+        if(DrawCustomButton("Show Constellations", StellariumRenderer.showConstellations)) {
+            StellariumRenderer.showConstellations = !StellariumRenderer.showConstellations;
             SaveSettings();
         }
 
@@ -497,7 +593,7 @@ internal static class OhMyStarsWindow {
         // }
         // ConsoleWidgets.EndRow();
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.CalcTextSize("  ").X);
-        if(DrawTopBarToggle("Show Constellation Boundaries", StellariumRenderer.showIAUConstellations)) {
+        if(DrawCustomButton("Show Constellation Boundaries", StellariumRenderer.showIAUConstellations)) {
             StellariumRenderer.showIAUConstellations = !StellariumRenderer.showIAUConstellations;
             SaveSettings();
         }
@@ -510,8 +606,18 @@ internal static class OhMyStarsWindow {
         // }
         // ConsoleWidgets.EndRow();
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.CalcTextSize("  ").X);
-        if(DrawTopBarToggle("Show RA/Dec Grid", StellariumRenderer.showRaDecGrid)) {
+        if(DrawCustomButton("Show RA/Dec Grid", StellariumRenderer.showRaDecGrid)) {
             StellariumRenderer.showRaDecGrid = !StellariumRenderer.showRaDecGrid;
+            SaveSettings();
+        }
+
+        // How the selected star (Stars tab) / multi system (Multi tab) is marked on the background:
+        // Simple = white name text (plus the highlight ring for systems); Draw Arrow = the green
+        // ring + arrow + name indicator.
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.CalcTextSize("  ").X);
+        if(DrawCustomButton(SelectionMarkerArrow ? "Selection Highlight: Draw Arrow" : "Selection Highlight: Simple",
+            SelectionMarkerArrow)) {
+            SelectionMarkerArrow = !SelectionMarkerArrow;
             SaveSettings();
         }
         ImGui.NewLine();
@@ -529,7 +635,7 @@ internal static class OhMyStarsWindow {
             // }
             // ConsoleWidgets.EndRow();
             // makes it as a button like the other settings
-            if(DrawTopBarToggle("Show Spectral Types", StellariumRenderer.filterBySpectral)) {
+            if(DrawCustomButton("Show Spectral Types", StellariumRenderer.filterBySpectral)) {
                 StellariumRenderer.filterBySpectral = !StellariumRenderer.filterBySpectral;
                 SaveSettings();
             }
@@ -569,7 +675,7 @@ internal static class OhMyStarsWindow {
             EndEntryIndent();
         }
         DrawThickSeparator();
-        DrawSectionHeader("Sky Culture", "Selects the Stellarium sky culture that provides the asterism lines, constellation names, and star labels.", ref _skyCultureExpanded);
+        DrawSectionHeader("Sky Culture", "Selects the Stellarium sky culture that provides the constellation lines, constellation names, and star labels.", ref _skyCultureExpanded);
 
         if(_skyCultureExpanded) {
             ImGui.Separator();
@@ -607,26 +713,26 @@ internal static class OhMyStarsWindow {
         }
 
         DrawThickSeparator();
-        DrawSectionHeader("Asterisms", "Asterisms are culturally defined patterns that connect selected stars into familiar shapes and constellations.", ref _asterismsExpanded);
+        DrawSectionHeader("Constellations", "Constellations are culturally defined patterns that connect selected stars into familiar shapes.", ref _constellationsExpanded);
 
-        if(_asterismsExpanded) {
+        if(_constellationsExpanded) {
             ImGui.Separator();
             BeginEntryIndent();
 
-            float asterismLineOpacity = StellariumRenderer.asterismLineOpacity;
-            ConsoleWidgets.BeginRow("Asterism Line Brightness");
-            if(ConsoleWidgets.SliderFloat("AsterismLineOpacity", ref asterismLineOpacity, 0f, 1f, asterismLineOpacity.ToString("F2", CultureInfo.InvariantCulture), pending: false)) {
-                StellariumRenderer.asterismLineOpacity = asterismLineOpacity;
+            float constellationLineOpacity = StellariumRenderer.constellationLineOpacity;
+            ConsoleWidgets.BeginRow("Constellation Line Brightness");
+            if(ConsoleWidgets.SliderFloat("ConstellationLineOpacity", ref constellationLineOpacity, 0f, 1f, constellationLineOpacity.ToString("F2", CultureInfo.InvariantCulture), pending: false)) {
+                StellariumRenderer.constellationLineOpacity = constellationLineOpacity;
                 SaveSettings();
             }
             ConsoleWidgets.EndRow();
 
             DrawColorEditRow(
-                "Asterism Line Color",
-                "AsterismColor",
-                () => StellariumRenderer.asterismLineColor,
+                "Constellation Line Color",
+                "ConstellationColor",
+                () => StellariumRenderer.constellationLineColor,
                 color => {
-                    StellariumRenderer.asterismLineColor = color;
+                    StellariumRenderer.constellationLineColor = color;
                     SaveSettings();
                 });
             EndEntryIndent();
@@ -707,7 +813,7 @@ internal static class OhMyStarsWindow {
         }
 
         DrawThickSeparator();
-        DrawSectionHeader("Alignment", "Fine-tunes the rotation of the asterism and IAU constellation lines - mainly a debug feature.", ref _alignmentExpanded);
+        DrawSectionHeader("Alignment", "Fine-tunes the rotation of the constellation and IAU boundary lines - mainly a debug feature.", ref _alignmentExpanded);
 
         if(_alignmentExpanded) {
             ImGui.Separator();
@@ -870,6 +976,54 @@ internal static class OhMyStarsWindow {
         }
     }
 
+    // Identifier list shared by the Stars tab dropdown and the Telescope tab readout.
+    private static void DrawCatalogIdentifierList(MultipleStarCatalog.Star catalogStar) {
+        if(_identifierLabelWidth == 0 || !_identifierFont.Equals(ImGui.GetFont()) ||
+            _identifierFontSize != ImGui.GetFontSize()) {
+            _identifierFont = ImGui.GetFont();
+            _identifierFontSize = ImGui.GetFontSize();
+            _identifierLabelWidth = CatalogIdentifiers.Catalogs.Select(c => c.Name)
+                .Concat(new[] { "Proper", "Bayer" }).Max(name => ImGui.CalcTextSize($"{name}:").X);
+        }
+        float valueX = ImGui.GetCursorPosX() + _identifierLabelWidth + ImGui.GetStyle().ItemSpacing.X;
+        foreach(var (name, value) in CatalogIdentifiers.Entries(catalogStar, includeCatalogNames: false,
+            struveSymbols: SupportsStruveSymbols)) {
+            ImGui.Text($"{name}:");
+            ImGui.SameLine();
+            ImGui.SetCursorPosX(valueX);
+            ImGui.Text(value);
+        }
+    }
+
+    // Constellation header for the Telescope tab readout: the object's full constellation name,
+    // drawn below the large display-id heading at the smaller heading size.
+    internal static void DrawConstellationHeader(string abbreviation) {
+        string name = StarDesignations.ConstellationFullName(abbreviation);
+        if(name.Length > 0)
+            DrawRegionHeaderLarge(name, 1.5f);
+    }
+
+    // Large header line for the Telescope tab readout (deep-sky object label).
+    internal static void DrawTelescopeHeader(string text) {
+        if(text.Length > 0)
+            DrawRegionHeaderLarge(text, 1.9f);
+    }
+
+    // The selected star's display-id heading drawn large (as the Stars tab draws it, scaled up),
+    // then the constellation, then its full identifier list - used by the Telescope tab readout.
+    internal static void DrawStarHeadingAndIdentifiers(long omsId) {
+        if(!OmsCatalog.Value.Stars.TryGetValue(omsId, out var star))
+            return;
+        string heading = StarDesignations.PrimaryHeading(star, SupportsStruveSymbols);
+        string bayer = StarDesignations.Bayer(star["bayer"], star["con"]);
+        if(heading.Length > 0)
+            DrawRegionHeaderLarge(heading, 1.9f);
+        if(bayer.Length > 0)
+            DrawRegionHeaderLarge(bayer, 1.5f);
+        DrawConstellationHeader(star["con"]);
+        DrawCatalogIdentifierList(star);
+    }
+
     // Same as ConsoleWidgets.RegionHeader (uppercase muted label plus trailing hairline rule),
     // but with the label font scaled up so the selected star name stands out.
     private static void DrawRegionHeaderLarge(string label, float scale) {
@@ -909,7 +1063,7 @@ internal static class OhMyStarsWindow {
         }
     }
 
-    public static bool DrawTopBarToggle(string label, bool enabled) {
+    public static bool DrawCustomButton(string label, bool enabled) {
         ConsoleStyle.PushLabelFont();
         float2 textSize = ImGui.CalcTextSize(label);
         float fontSize = ImGui.GetFontSize();
@@ -971,18 +1125,7 @@ internal static class OhMyStarsWindow {
         return clicked;
     }
 
-    internal static void KeepStarMousePicker() {
-        if(MousePointerEnabled && !StarsEditWindow.VanillaMode &&
-            (!StarPicker.Active || StarPicker.IsActiveFor(MousePickerOwner) || MultipleStarView.IsMousePickerActive)) {
-            if(!StarPicker.IsActiveFor(MousePickerOwner))
-                StarPicker.Start(MousePickerOwner, SetSelectedStarFromPick,
-                    id => OmsCatalog.Value.Stars.TryGetValue(id, out var entry) && !entry.IsSystemCompanion);
-            StarPicker.KeepAlive(MousePickerOwner);
-        }
-    }
-
     private static void DrawInformation() {
-        KeepStarMousePicker();
         float searchByWidth = ImGui.CalcItemWidth() * 0.5f;
         float searchByRowWidth = ImGui.CalcTextSize("Search By:").X + ImGui.GetStyle().ItemSpacing.X + searchByWidth;
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, (ImGui.GetContentRegionAvail().X - searchByRowWidth) * 0.5f));
@@ -1045,8 +1188,6 @@ internal static class OhMyStarsWindow {
             selection = null;
 
         if(selection == null) {
-            _dropdownLabelHip = 0;
-            _dropdownLabelName = string.Empty;
             ImGui.TextColored(in ConsoleStyle.TextMuted, "No star selected for Stars. Select a star above or with the cursor.");
             return;
         }
@@ -1054,14 +1195,6 @@ internal static class OhMyStarsWindow {
         StarInformation star = selection.Value.Star;
         string starDisplayName = StarDisplayName(star);
         _selectedStarHip = star.Hip;
-
-        if(_starSelectionMode == StarSelectionMode.Constellation) {
-            _dropdownLabelHip = 0;
-            _dropdownLabelName = string.Empty;
-        } else {
-            _dropdownLabelHip = star.Hip;
-            _dropdownLabelName = starDisplayName;
-        }
 
         ImGui.NewLine();
         ImGui.Separator();
@@ -1099,23 +1232,8 @@ internal static class OhMyStarsWindow {
         DrawInformationValue("Distance (LY)", star.Distance);
         if(ImGui.ArrowButton("##StarCatalogIdentifiers", _showStarIdentifiers ? ImGuiDir.Down : ImGuiDir.Right))
             _showStarIdentifiers = !_showStarIdentifiers;
-        if(_showStarIdentifiers && OmsCatalog.Value.Stars.TryGetValue(star.Hip, out var catalogStar)) {
-            if(_identifierLabelWidth == 0 || !_identifierFont.Equals(ImGui.GetFont()) ||
-                _identifierFontSize != ImGui.GetFontSize()) {
-                _identifierFont = ImGui.GetFont();
-                _identifierFontSize = ImGui.GetFontSize();
-                _identifierLabelWidth = CatalogIdentifiers.Catalogs.Select(c => c.Name)
-                    .Concat(new[] { "Proper", "Bayer" }).Max(name => ImGui.CalcTextSize($"{name}:").X);
-            }
-            float valueX = ImGui.GetCursorPosX() + _identifierLabelWidth + ImGui.GetStyle().ItemSpacing.X;
-            foreach(var (name, value) in CatalogIdentifiers.Entries(catalogStar, includeCatalogNames: false,
-                struveSymbols: SupportsStruveSymbols)) {
-                ImGui.Text($"{name}:");
-                ImGui.SameLine();
-                ImGui.SetCursorPosX(valueX);
-                ImGui.Text(value);
-            }
-        }
+        if(_showStarIdentifiers && OmsCatalog.Value.Stars.TryGetValue(star.Hip, out var catalogStar))
+            DrawCatalogIdentifierList(catalogStar);
 
         ImGui.Dummy(new float2(0f, 4f));
         ImGui.NewLine();
@@ -1401,13 +1519,6 @@ internal static class OhMyStarsWindow {
         return null;
     }
 
-    // Called by StarPicker for each star picked with the cursor.
-    public static void SetSelectedStarFromPick(int hip) {
-        _selectedStarHip = hip;
-        _dropdownLabelHip = hip;
-        _dropdownLabelName = SkyCulturesRenderer.DescribeStar(hip);
-    }
-
     private static int FindBayerStarIndex(IReadOnlyList<BayerStarInformation> stars, int hip) {
         for(int index = 0; index < stars.Count; index++) {
             if(stars[index].Star.Hip == hip)
@@ -1420,12 +1531,28 @@ internal static class OhMyStarsWindow {
 
     public static int SelectedStarHip => _selectedStarHip;
 
-    // The star to label in the 3D view because it's the live Proper/Bayer dropdown selection.
-    public static bool TryGetDropdownSelectedStarLabel(out int hip, out string name) {
-        hip = _dropdownLabelHip;
-        name = _dropdownLabelName;
-        return hip > 0 && !string.IsNullOrEmpty(name);
+    // The star the shared background selection marker should mark, decided by the visible tab:
+    // the Stars tab marks the selected star, the Multi tab marks the selected system's primary.
+    // Other tabs (and a hidden window) draw no marker.
+    public static bool TryGetSelectionMarker(out int omsId, out bool multiSystem) {
+        omsId = 0;
+        multiSystem = false;
+        if(MultipleStarView.TabVisible) {
+            multiSystem = true;
+            omsId = checked((int)(MultipleStarView.SelectedPrimaryId ?? 0));
+        } else if(InformationTabVisible) {
+            omsId = _selectedStarHip;
+        }
+        return omsId > 0;
     }
+
+    // Vehicles in the mod's Track Stars hold: zero rotation rate relative to the star background,
+    // implemented exactly like the star orientation mode - a Custom attitude track in the EclBody
+    // frame (the frame the stars are drawn in), reapplied every tick from the PrepareWorker prefix.
+    // A plain rate hold (track target None) cannot do this: the game's rate branch has no attitude
+    // feedback (ErrorAngles stays zero) and orbit-rate rotation sits inside the rate deadband.
+    // TargetEuler is the vehicle's attitude captured at engage; Restore is the mode to go back to.
+    private static readonly Dictionary<Vehicle, (PreviousAttitudeMode Restore, double3 TargetEuler)> _trackStarsVehicles = new();
 
     public static bool TryGetOrientedStar(Vehicle vehicle, out int hip) {
         hip = 0;
@@ -1439,6 +1566,7 @@ internal static class OhMyStarsWindow {
         _previousAttitudeModes.Clear();
         _pendingDisengage.Clear();
         _savedRateCommands.Clear();
+        _trackStarsVehicles.Clear();
     }
 
     // Skip the normal PrepareWorker reapply for a vehicle whose disengage is handled this tick.
@@ -1457,7 +1585,7 @@ internal static class OhMyStarsWindow {
         FlightComputer flightComputer = vehicle.FlightComputer;
         if(_previousAttitudeModes.TryGetValue(vehicle, out PreviousAttitudeMode? previous)) {
             _previousAttitudeModes.Remove(vehicle);
-            ApplyPreviousAttitudeMode(flightComputer, previous);
+            ApplyPreviousAttitudeMode(vehicle, previous);
         } else {
             flightComputer.CustomAttitudeTarget = _savedRateCommands.TryGetValue(vehicle, out double3 saved)
                 ? saved
@@ -1503,6 +1631,16 @@ internal static class OhMyStarsWindow {
             }
         }
 
+        // A Track Stars rate hold is also left whenever the game itself changes attitude mode.
+        if(owner == null) {
+            foreach(Vehicle candidate in _trackStarsVehicles.Keys) {
+                if(ReferenceEquals(candidate.FlightComputer, flightComputer)) {
+                    owner = candidate;
+                    break;
+                }
+            }
+        }
+
         if(owner != null) {
             ClearOrientedStar(owner);
         }
@@ -1518,6 +1656,7 @@ internal static class OhMyStarsWindow {
         _orientedVehicles.Remove(vehicle);
         _pendingDisengage.Remove(vehicle);
         _previousAttitudeModes.Remove(vehicle);
+        _trackStarsVehicles.Remove(vehicle);
 
         FlightComputer flightComputer = vehicle.FlightComputer;
         flightComputer.CustomAttitudeTarget = _savedRateCommands.TryGetValue(vehicle, out double3 saved)
@@ -1547,12 +1686,14 @@ internal static class OhMyStarsWindow {
         return _orientedVehicles.TryGetValue(vehicle, out int orientedHip) && orientedHip == hip;
     }
 
-    private static PreviousAttitudeMode SnapshotAttitudeMode(FlightComputer flightComputer) {
+    private static PreviousAttitudeMode SnapshotAttitudeMode(Vehicle vehicle) {
+        FlightComputer flightComputer = vehicle.FlightComputer;
         return new PreviousAttitudeMode {
             AttitudeMode = flightComputer.AttitudeMode,
             AttitudeFrame = flightComputer.AttitudeFrame,
             AttitudeTrackTarget = flightComputer.AttitudeTrackTarget,
-            CustomAttitudeTarget = flightComputer.CustomAttitudeTarget
+            CustomAttitudeTarget = flightComputer.CustomAttitudeTarget,
+            NavballFrame = vehicle.NavBallData.Frame
         };
     }
 
@@ -1561,7 +1702,8 @@ internal static class OhMyStarsWindow {
     // frame. CustomAttitudeTarget is restored/zeroed FIRST because the patches fire before the mode
     // flips (still Custom) and rate-hold reads that field as the body rate command - leaving the
     // mod's star angles there is what caused the wild spin.
-    private static void ApplyPreviousAttitudeMode(FlightComputer flightComputer, PreviousAttitudeMode previous) {
+    private static void ApplyPreviousAttitudeMode(Vehicle vehicle, PreviousAttitudeMode previous) {
+        FlightComputer flightComputer = vehicle.FlightComputer;
         if(previous.AttitudeTrackTarget is FlightComputerAttitudeTrackTarget.None or FlightComputerAttitudeTrackTarget.Custom) {
             flightComputer.CustomAttitudeTarget = previous.CustomAttitudeTarget;
         } else {
@@ -1579,6 +1721,10 @@ internal static class OhMyStarsWindow {
         // The buttons always leave Auto engaged for these paths; restore Manual if that is what the
         // vehicle was in before the mod took over.
         flightComputer.AttitudeMode = previous.AttitudeMode;
+
+        // The navball display frame is set by the game's buttons alongside the mode (SetEnum), so
+        // hand it back too; _navBallData is only exposed read-only, hence the field access.
+        AccessTools.FieldRefAccess<Vehicle, NavBallData>(vehicle, "_navBallData").Frame = previous.NavballFrame;
     }
 
     // Marks the vehicle for disengage; the mod's PrepareWorker reapply performs the previous-mode
@@ -1613,7 +1759,11 @@ internal static class OhMyStarsWindow {
         bool alreadyOriented = _orientedVehicles.ContainsKey(vehicle);
         if(!alreadyOriented) {
             FlightComputer flightComputer = vehicle.FlightComputer;
-            _previousAttitudeModes[vehicle] = SnapshotAttitudeMode(flightComputer);
+            // A Track Stars hold is one of the mod's own modes too: chain its original restore
+            // point instead of snapshotting the hold itself.
+            _previousAttitudeModes[vehicle] = _trackStarsVehicles.Remove(vehicle, out var trackHold)
+                ? trackHold.Restore
+                : SnapshotAttitudeMode(vehicle);
             _savedRateCommands[vehicle] = flightComputer.CustomAttitudeTarget;
         }
 
@@ -1710,6 +1860,79 @@ internal static class OhMyStarsWindow {
         vehicle.FlightComputer.AttitudeFrame = VehicleReferenceFrame.EclBody;
         vehicle.FlightComputer.AttitudeTrackTarget = FlightComputerAttitudeTrackTarget.Custom;
         vehicle.FlightComputer.CustomAttitudeTarget = new double3(roll, yaw, pitch);
+    }
+
+    // Whether the controlled vehicle is in the mod's Track Stars rate hold.
+    public static bool IsTrackingStars {
+        get {
+            Vehicle? vehicle = Program.ControlledVehicle;
+            return vehicle != null && _trackStarsVehicles.ContainsKey(vehicle);
+        }
+    }
+
+    // Whether this vehicle is in the mod's Track Stars rate hold (PrepareWorker reapply check).
+    public static bool IsTrackStarsVehicle(Vehicle vehicle) =>
+        vehicle != null && _trackStarsVehicles.ContainsKey(vehicle);
+
+    // The vehicle's current attitude as EclBody euler angles, composed the same way the game's own
+    // MMU attitude hold builds its EnuBody command (PhysicsBubble.ApplyMmuAttitudeTarget).
+    private static double3 CurrentEclBodyEuler(Vehicle vehicle) {
+        doubleQuat eclBody2Cci = VehicleReferenceFrameEx.GetEclBody2Cci(vehicle.Parent.GetCce2Cci());
+        doubleQuat attitude = doubleQuat.Concatenate(vehicle.GetHelm2Cci(), eclBody2Cci.Inverse());
+        return VehicleReferenceFrame.EclBody.QuaternionToEulerAngles(attitude);
+    }
+
+    // The Track Stars mode fields, mirroring ApplyStarOrientation: a Custom attitude track in the
+    // EclBody frame commanding the attitude captured at engage time, so the vehicle holds zero
+    // rotation rate relative to the stars with full attitude feedback. Mid-frame writes get
+    // stomped by the game's own per-tick state pass, so this is reapplied from the PrepareWorker
+    // prefix every tick using direct field writes.
+    public static void ApplyTrackStars(Vehicle vehicle) {
+        if(vehicle == null || !_trackStarsVehicles.TryGetValue(vehicle, out var hold))
+            return;
+        FlightComputer flightComputer = vehicle.FlightComputer;
+        flightComputer.AttitudeMode = FlightComputerAttitudeMode.Auto;
+        flightComputer.AttitudeFrame = VehicleReferenceFrame.EclBody;
+        flightComputer.AttitudeTrackTarget = FlightComputerAttitudeTrackTarget.Custom;
+        flightComputer.CustomAttitudeTarget = hold.TargetEuler;
+    }
+
+    // Toggles the Track Stars hold on the controlled vehicle, mirroring how star orientation
+    // engages/disengages its custom mode. Engaging captures the vehicle's current attitude as
+    // EclBody euler angles, composed the same way the game's own MMU attitude hold builds its
+    // EnuBody command (PhysicsBubble.ApplyMmuAttitudeTarget). Toggling off restores the previously
+    // used flight computer settings through the same pending-disengage path (applied on the mod's
+    // own PrepareWorker pass, where the write sticks). Leaving the hold through the game's own
+    // mode buttons is detected by the existing flight computer patches (ClearOrientedStar).
+    public static void ToggleTrackStars() {
+        Vehicle? vehicle = Program.ControlledVehicle;
+        if(vehicle == null)
+            return;
+
+        if(_trackStarsVehicles.Remove(vehicle, out var hold)) {
+            DefaultCategory.Log.Info($"[OhMyStars] ToggleTrackStars disengage vehicle={vehicle.Id}");
+            _previousAttitudeModes[vehicle] = hold.Restore;
+            PressGameRateButton(vehicle);
+            return;
+        }
+
+        // If the vehicle is in the mod's star orientation mode, chain that mode's original restore
+        // point instead of snapshotting the mod's own Custom/EclBody state, and take the vehicle
+        // out of star orientation so the two reapplies don't fight.
+        if(!_previousAttitudeModes.Remove(vehicle, out PreviousAttitudeMode? previous))
+            previous = SnapshotAttitudeMode(vehicle);
+        _orientedVehicles.Remove(vehicle);
+        _savedRateCommands.Remove(vehicle);
+
+        // Current attitude in the star-background (EclBody) frame.
+        double3 targetEuler = CurrentEclBodyEuler(vehicle);
+
+        _trackStarsVehicles[vehicle] = (previous, targetEuler);
+        // Switch the navball display to the star frame alongside the mode, like the game's own
+        // frame buttons do; _navBallData is only exposed read-only, hence the field access.
+        AccessTools.FieldRefAccess<Vehicle, NavBallData>(vehicle, "_navBallData").Frame = VehicleReferenceFrame.EclBody;
+        ApplyTrackStars(vehicle);
+        DefaultCategory.Log.Info($"[OhMyStars] ToggleTrackStars engage vehicle={vehicle.Id}");
     }
 
     public static bool TryGetStarPointer(out int hip, out double3? catalogDirection,

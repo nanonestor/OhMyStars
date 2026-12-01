@@ -14,6 +14,17 @@
 
   <Import Project="OhMyStars.csproj.user.props" Condition="Exists('OhMyStars.csproj.user.props')" />
 
+  <!-- Simple dev switch: set to true to compile the in-game developer review tools
+       (Multi component type dropdowns, review notes entry and definitive-system approvals).
+       Regular builds ship WITHOUT them. Flip it here, or set it in the untracked
+       OhMyStars.csproj.user.props imported above. -->
+  <PropertyGroup>
+    <DevReviewTools Condition="'$(DevReviewTools)' == ''">false</DevReviewTools>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(DevReviewTools)' == 'true'">
+    <DefineConstants>$(DefineConstants);OMS_DEV_REVIEWS</DefineConstants>
+  </PropertyGroup>
+
 
 <PropertyGroup>
   <!-- <Configuration Condition=" '$(Configuration)' == '' ">Release</Configuration> -->
@@ -60,9 +71,12 @@
     <ModContent Include="..\parts\hubble\build\*_Anim.glb">
       <TargetPath>Animations\%(Filename)%(Extension)</TargetPath>
     </ModContent>
+    <!-- For now disabling this part in lieu of a custom altered texture -->
+    <!--
     <ModContent Include="..\parts\hubble\build\*.png">
       <TargetPath>Textures\%(Filename)%(Extension)</TargetPath>
     </ModContent>
+    -->
     <ModContent Include="..\parts\hubble\build\HubbleTubeAssets.xml;..\parts\hubble\HubbleTubeGameData.xml">
       <TargetPath>parts\%(Filename)%(Extension)</TargetPath>
     </ModContent>

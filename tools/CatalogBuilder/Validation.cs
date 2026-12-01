@@ -26,6 +26,14 @@ internal static class Validation
                 string[] r = Csv.Parse(line);
                 userReviews[(r[1], r[3])] = (long.Parse(r[2], Program.Invariant), r[5]);
             }
+        var fallbackReviews = new Dictionary<(string Wds, string Label), (long ComponentId, string Desired)>();
+        string fallbackReviewsPath = Path.Combine(output, "velocity-fallback-reviews.csv");
+        if (File.Exists(fallbackReviewsPath))
+            foreach (string line in File.ReadLines(fallbackReviewsPath).Skip(1))
+            {
+                string[] r = Csv.Parse(line);
+                fallbackReviews[(r[1], r[3])] = (long.Parse(r[2], Program.Invariant), r[5]);
+            }
         string[] sourceHeader = Csv.Parse(File.ReadLines(source).First());
         string[] header = Csv.Parse(File.ReadLines(catalog).First());
         var columns = header.Select((name, index) => (name, index)).ToDictionary(p => p.name, p => p.index);
@@ -237,15 +245,34 @@ internal static class Validation
                 {
                     var own = Builder.EffectiveMotion(Program.Number(Get(row, "pmra")), Program.Number(Get(row, "pmdec")), label, pairs!);
                     var main = Builder.EffectiveMotion(Program.Number(Get(primary!, "pmra")), Program.Number(Get(primary!, "pmdec")), Get(primary!, "component_label"), pairs!);
-                    double? velocity = Builder.RelativeTangentialVelocityKms(own.Ra, own.Dec, main.Ra, main.Dec,
-                        Program.Number(Get(primary!, "dist")), Program.Number(Get(row, "dist")));
-                    if (velocity is > 75.0) expected = "V";
-                    else if (Builder.SeparationFromPrimary(pairs!, hierarchy.Leaves,
-                                 Get(primary!, "component_label"), label) is < 10.0) expected = "C";
-                    else if (orbitalCompanions.Contains(id)) expected = "C";
+                    Builder.KinematicState Kinematics(string[] r, (double? Ra, double? Dec) motion) => new(
+                        Program.Number(Get(r, "vx")), Program.Number(Get(r, "vy")), Program.Number(Get(r, "vz")),
+                        motion.Ra, motion.Dec, Program.Number(Get(r, "rv")), Program.Number(Get(r, "dist")));
+                    double? velocity = Builder.RelativeVelocityKms(Kinematics(row, own), Kinematics(primary!, main));
+                    if (velocity is double kms)
+                    {
+                        if (kms < 10.0) expected = "C";
+                        else if (kms >= 20.0) expected = "V";
+                        else
+                        {
+                            double? rho = Builder.SeparationFromPrimary(pairs!, hierarchy.Leaves,
+                                    Get(primary!, "component_label"), label)
+                                ?? Builder.AngularSeparationArcsec(
+                                    Program.Number(Get(row, "ra")), Program.Number(Get(row, "dec")),
+                                    Program.Number(Get(primary!, "ra")), Program.Number(Get(primary!, "dec")));
+                            expected = rho is <= 10.0 or null ? "Q" : "V";
+                        }
+                    }
+                    else if (fallbackReviews.TryGetValue((wds, label), out var fallback))
+                    {
+                        Require(fallback.ComponentId == id, "fallback review identity mismatch for OMS " + id);
+                        expected = fallback.Desired;
+                    }
                     else expected = questionable.Contains(label) ? "Q" :
                         visual.Contains(label) ? physical.Contains(label) ? "Q" : "V" :
                         Builder.IsExtremeMotionDifference(own.Ra, own.Dec, main.Ra, main.Dec) ? "Q" : "C";
+                    // ORB6-supported pairs are promoted to C regardless of relative velocity.
+                    if (expected is "Q" or "V" && orbitalCompanions.Contains(id)) expected = "C";
                 }
                 Require(role == expected, "incorrect uncertainty/Visual role for OMS " + id);
             }

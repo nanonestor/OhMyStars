@@ -67,9 +67,9 @@ not certify that a row's RA/Dec was measured by Gaia.
 | `pmra` | Right-ascension proper motion including cos(dec), milliarcseconds/year. |
 | `pmdec` | Declination proper motion, milliarcseconds/year. |
 | `pm_src` | Proper-motion provenance. |
-| `vx` | Source equatorial Cartesian X velocity, parsecs/year, as supplied. |
-| `vy` | Source equatorial Cartesian Y velocity, parsecs/year. |
-| `vz` | Source equatorial Cartesian Z velocity, parsecs/year. |
+| `vx` | Source equatorial Cartesian X velocity, km/s, as supplied by AT-HYG (unlike legacy HYG, which used parsecs/year). |
+| `vy` | Source equatorial Cartesian Y velocity, km/s. |
+| `vz` | Source equatorial Cartesian Z velocity, km/s. |
 | `spect` | Source spectral classification, including qualifiers. |
 | `spect_src` | Spectral-classification provenance. |
 
@@ -160,18 +160,35 @@ AT-HYG motions remain unchanged.
 
 - **S:** no retained multiple-system association; not proof of physical singleness.
 - **P:** designated system primary/anchor.
-- **C:** retained companion without the V/Q/U evidence described below, or
-  supported physical/orbit evidence or a documented curated correction.
+- **C:** relative space velocity below 10 km/s, supported physical/orbit
+  evidence, a documented curated correction, or a retained unknown-velocity
+  companion without the V/Q/U evidence described below.
   C is not a guarantee of gravitational binding.
 - **U:** identification/classification unknown. WDS I warns that the precise
   object may not be the intended pair; affected endpoint leaves, including
   an anchor, retain U rather than P/C/V/Q.
-- **V:** uncontested explicit optical/nonphysical notes or WDS S/U/Y flags.
+- **V:** relative space velocity of 20 km/s or more, or 10-20 km/s outside
+  10 arcseconds of separation; with unknown velocity, uncontested explicit
+  optical/nonphysical notes or WDS S/U/Y flags.
   The WDS flag U is distinct from this catalog's U role code.
-- **Q:** tentative optical evidence, conflicting physical/optical evidence,
-  or the extreme motion-only discrepancy below.
+- **Q:** relative space velocity of 10-20 km/s within 10 arcseconds of
+  separation (or with unknown separation); with unknown velocity, tentative
+  optical evidence, conflicting physical/optical evidence, or the extreme
+  motion-only discrepancy below.
 
-The motion-only rule computes the companion-minus-primary vector magnitude:
+The relative space velocity matches the in-game "rel Vel (km/s)" value: the
+3D difference of the AT-HYG Cartesian velocities `vx`/`vy`/`vz` (km/s) when
+both stars record all three components, otherwise each star's own tangential
+velocity (4.74047 × pm[arcsec/yr] × its own distance[pc]) differenced per
+axis, plus the radial-velocity term when both stars record `rv`. Curated
+famous-system roles and explicit user component reviews outrank the velocity
+rule. Instantaneous velocity differences include orbital motion, so this is
+a heuristic, not a gravitational-binding test.
+
+When the relative velocity cannot be computed, the desired types preserved
+from the user's earlier component reviews apply first; remaining components
+use the motion-only rule, which computes the companion-minus-primary vector
+magnitude:
 
 `delta_mu = sqrt((pmra - primary_pmra)^2 + (pmdec - primary_pmdec)^2)`
 
@@ -191,7 +208,8 @@ conflicting with optical evidence also gives Q. Curated physical exceptions
 are separately documented in [oms-notes.txt](oms-notes.txt).
 
 A supported, unique grade 1-5 ORB6 individual-pair orbit association may
-promote its Q/V companion to C, without overriding P or U. An inner
+promote its Q/V companion to C regardless of relative velocity, without
+overriding P or U. An inner
 subsystem orbit does not by itself establish an outer system's binding.
 ORB6 elements remain in a separate snapshot, not columns in this CSV.
 See the [ORB6 source attribution](attributions.md#sixth-catalog-of-orbits-of-visual-binary-stars-orb6)

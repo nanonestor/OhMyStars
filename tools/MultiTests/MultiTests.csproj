@@ -5,6 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- Tests always exercise the developer review tools, which regular mod builds omit. -->
+    <DefineConstants>$(DefineConstants);OMS_DEV_REVIEWS</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\src\MultipleStarCatalog.cs" Link="MultipleStarCatalog.cs" />

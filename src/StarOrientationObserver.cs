@@ -44,6 +44,10 @@ internal static class StarOrientationObserver {
                 // to the newly controlled vehicle nor discards the state the previous one was left in.
                 if(OhMyStarsWindow.TryGetOrientedStar(__instance, out int hip)) {
                     OhMyStarsWindow.ApplyStarOrientation(__instance, hip);
+                } else if(OhMyStarsWindow.IsTrackStarsVehicle(__instance)) {
+                    // The Track Stars rate hold is reapplied the same way: mid-frame writes get
+                    // stomped by the game's per-tick state pass, so the fields are asserted here.
+                    OhMyStarsWindow.ApplyTrackStars(__instance);
                 }
             } catch(Exception ex) {
                 DefaultCategory.Log.Warning($"[OhMyStars] PrepareWorker Prefix: {ex}");

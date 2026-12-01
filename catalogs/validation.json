@@ -16,14 +16,14 @@
   "roles": {
     "S": 289929,
     "P": 36995,
-    "C": 45372,
-    "V": 5508,
-    "Q": 626,
+    "C": 40035,
+    "V": 9483,
+    "Q": 1988,
     "U": 265
   },
   "review_rows": 15,
-  "catalog_sha256": "71C72BA6FDC02241C958FA4F7746ECF08E8904E3C816CF71B2BEF8C3A11D5001",
+  "catalog_sha256": "1B560973976AE2F25D80D9BD99AFC64ADCF674231C2178AC3D176E4632CB0A5D",
   "shared_gaia_ids_allowed": true,
   "scientific_identity_review_required": true,
-  "definitively_correct_systems": 7883
+  "definitively_correct_systems": 0
 }

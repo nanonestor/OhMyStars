@@ -31,6 +31,37 @@ internal static class StarDesignations {
     public static string ConstellationGenitive(string abbreviation) =>
         Genitives.GetValueOrDefault(abbreviation.Trim(), abbreviation.Trim());
 
+    // IAU constellation full (nominative) names, plus OpenNGC's Serpens Caput/Cauda split codes.
+    private static readonly IReadOnlyDictionary<string, string> FullNames = new Dictionary<string, string>(StringComparer.Ordinal) {
+        ["And"] = "Andromeda", ["Ant"] = "Antlia", ["Aps"] = "Apus", ["Aqr"] = "Aquarius",
+        ["Aql"] = "Aquila", ["Ara"] = "Ara", ["Ari"] = "Aries", ["Aur"] = "Auriga",
+        ["Boo"] = "Bootes", ["Cae"] = "Caelum", ["Cam"] = "Camelopardalis", ["Cnc"] = "Cancer",
+        ["CVn"] = "Canes Venatici", ["CMa"] = "Canis Major", ["CMi"] = "Canis Minor",
+        ["Cap"] = "Capricornus", ["Car"] = "Carina", ["Cas"] = "Cassiopeia", ["Cen"] = "Centaurus",
+        ["Cep"] = "Cepheus", ["Cet"] = "Cetus", ["Cha"] = "Chamaeleon", ["Cir"] = "Circinus",
+        ["Col"] = "Columba", ["Com"] = "Coma Berenices", ["CrA"] = "Corona Australis",
+        ["CrB"] = "Corona Borealis", ["Crv"] = "Corvus", ["Crt"] = "Crater", ["Cru"] = "Crux",
+        ["Cyg"] = "Cygnus", ["Del"] = "Delphinus", ["Dor"] = "Dorado", ["Dra"] = "Draco",
+        ["Equ"] = "Equuleus", ["Eri"] = "Eridanus", ["For"] = "Fornax", ["Gem"] = "Gemini",
+        ["Gru"] = "Grus", ["Her"] = "Hercules", ["Hor"] = "Horologium", ["Hya"] = "Hydra",
+        ["Hyi"] = "Hydrus", ["Ind"] = "Indus", ["Lac"] = "Lacerta", ["Leo"] = "Leo",
+        ["LMi"] = "Leo Minor", ["Lep"] = "Lepus", ["Lib"] = "Libra", ["Lup"] = "Lupus",
+        ["Lyn"] = "Lynx", ["Lyr"] = "Lyra", ["Men"] = "Mensa", ["Mic"] = "Microscopium",
+        ["Mon"] = "Monoceros", ["Mus"] = "Musca", ["Nor"] = "Norma", ["Oct"] = "Octans",
+        ["Oph"] = "Ophiuchus", ["Ori"] = "Orion", ["Pav"] = "Pavo", ["Peg"] = "Pegasus",
+        ["Per"] = "Perseus", ["Phe"] = "Phoenix", ["Pic"] = "Pictor", ["Psc"] = "Pisces",
+        ["PsA"] = "Piscis Austrinus", ["Pup"] = "Puppis", ["Pyx"] = "Pyxis", ["Ret"] = "Reticulum",
+        ["Sge"] = "Sagitta", ["Sgr"] = "Sagittarius", ["Sco"] = "Scorpius", ["Scl"] = "Sculptor",
+        ["Sct"] = "Scutum", ["Ser"] = "Serpens", ["Se1"] = "Serpens Caput", ["Se2"] = "Serpens Cauda",
+        ["Sex"] = "Sextans", ["Tau"] = "Taurus", ["Tel"] = "Telescopium", ["Tri"] = "Triangulum",
+        ["TrA"] = "Triangulum Australe", ["Tuc"] = "Tucana", ["UMa"] = "Ursa Major", ["UMi"] = "Ursa Minor",
+        ["Vel"] = "Vela", ["Vir"] = "Virgo", ["Vol"] = "Volans", ["Vul"] = "Vulpecula"
+    };
+
+    // Full constellation name for an IAU abbreviation, or "" when unknown/blank.
+    public static string ConstellationFullName(string abbreviation) =>
+        FullNames.GetValueOrDefault(abbreviation.Trim(), "");
+
     public static string Heading(string proper, string flamsteed, string constellation) =>
         string.Join(" / ", new[] { proper.Trim(), Designation(flamsteed.Trim(), constellation) }.Where(s => s.Length > 0));
 
@@ -82,11 +113,13 @@ internal static class StarDesignations {
         if(flamsteed.Length > 0)
             return flamsteed;
         foreach(var (column, name) in new[] {
-            ("stf", "F. Struve"), ("stt", "O. Struve"), ("bu", "Burnham"), ("hd", "HD")
+            // Prefer common catalog identifiers before falling back to the full catalog list - F. Struve, O. Struve, Burnham, HD, AT-HYG, Tycho
+            ("stf", "F. Struve"), ("stt", "O. Struve"), ("bu", "Burnham"), ("hd", "HD"), ("hyg", "AT-HYG"), ("tyc", "Tycho")
         })
             if(!string.IsNullOrWhiteSpace(star[column]))
                 return CatalogIdentifier(column, name, star[column].Trim());
-        return "";
+        // lastly, fall back to the OMS identifier.
+        return $"OMS {star.Id}";
     }
 
     public static string NavballName(MultipleStarCatalog.Star star) {

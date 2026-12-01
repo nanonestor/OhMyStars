@@ -6,9 +6,10 @@ using System;
 namespace OhMyStars;
 
 // Cursor star-picking mode. While active, every left click in the 3D view (not over an ImGui window) finds the
-// catalog star drawn closest to the cursor (the catalog scan happens only once per click) and marks it with an
-// indicator. In continuous mode the pick is reported to the owner's callback immediately, so the user can keep
-// clicking until the right star is selected. In confirm mode clicks keep re-picking a pending star, and a small\n// window offers Confirm / Cancel before reporting it.
+// catalog star drawn closest to the cursor (the catalog scan happens only once per click) and reports it.
+// In continuous mode the pick is reported to the owner's callback immediately and the window's own selection
+// marker shows the result; the picker draws nothing itself. In confirm mode clicks keep re-picking a pending
+// star, the picker marks it with its ring + arrow indicator, and a small window offers Confirm / Cancel.
 internal static unsafe class StarPicker {
     private const float PickRadiusPx = 20f;
     private const float ClickDragTolerancePx = 4f;
@@ -121,13 +122,19 @@ internal static unsafe class StarPicker {
             }
         }
 
-        if(CurrentHip <= 0)
+        if(!ConfirmMode || CurrentHip <= 0)
             return;
 
         if(!SkyCulturesRenderer.TryGetStarScreen(CurrentHip, camera, center, radius, GameStarSpace.GetObserverPc(camera), out float2 screen))
             return;
 
-        // Indicator: a ring around the star plus an arrow coming in from the upper-left with the name.
+        DrawIndicator(drawList, screen, SkyCulturesRenderer.BackgroundName(CurrentHip));
+        _pendingScreen = screen;
+    }
+
+    // Indicator: a ring around the star plus an arrow coming in from the upper-left with the name.
+    // Used for confirm-mode picks and reused by the window's selection marker in Draw Arrow style.
+    public static void DrawIndicator(ImDrawListPtr drawList, float2 screen, string name) {
         ImColor8 outline = new ImColor8(0, 0, 0, 220);
         ImColor8 color = new ImColor8(0, 255, 140, 255);
         ImDrawListExtensions.AddCircle(drawList, screen, 11f, outline, 0, 4f);
@@ -139,12 +146,10 @@ internal static unsafe class StarPicker {
         ImDrawListExtensions.AddLine(drawList, tail, tip, color, 2f);
         ImDrawListExtensions.AddTriangleFilled(drawList, tip, tip + new float2(-10f, -2f), tip + new float2(-2f, -10f), color);
 
-        string name = SkyCulturesRenderer.BackgroundName(CurrentHip);
         float textHeight = ImGui.CalcTextSize(name).Y;
         float2 labelPosition = tail + new float2(-4f, -textHeight - 10f);
         if(name.Length > 0)
             SkyLabelRenderer.Add(labelPosition, color, name, 3);
-        _pendingScreen = screen;
     }
 
     private static float2 _pendingScreen;

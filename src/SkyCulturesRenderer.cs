@@ -234,6 +234,7 @@ public static class SkyCulturesRenderer {
 
     private static readonly ImColor8 white = new ImColor8(255, 255, 255, 255);
 
+    // hipToDirection maps HIP IDs to their static sky directions.
     private static readonly Dictionary<int, double3> hipToDirection = new();
     // 1 / distance in parsecs, the same value the game's star binaries store per star for its 3D shift.
     private static readonly Dictionary<int, float> hipToInvPc = new();
@@ -272,22 +273,22 @@ public static class SkyCulturesRenderer {
         ResolveSegments();
     }
 
-    public static void Draw(ImDrawListPtr draw_list, Camera camera, double3 center, double radius, bool showAsterisms, bool showAsterismNames, bool showStarNames) {
+    public static void Draw(ImDrawListPtr draw_list, Camera camera, double3 center, double radius, bool showConstellations, bool showConstellationNames, bool showStarNames) {
         double3 cameraPc = GameStarSpace.GetObserverPc(camera);
 
-        if(showAsterisms)
-            DrawAsterisms(draw_list, camera, center, radius, cameraPc);
+        if(showConstellations)
+            DrawConstellations(draw_list, camera, center, radius, cameraPc);
 
-        if(showAsterismNames)
-            DrawAsterismNames(draw_list, camera, center, radius, cameraPc);
+        if(showConstellationNames)
+            DrawConstellationNames(draw_list, camera, center, radius, cameraPc);
 
         if(showStarNames)
             DrawStarNames(draw_list, camera, center, radius, cameraPc);
     }
 
 
-    public static void DrawAsterisms(ImDrawListPtr draw_list, Camera camera, double3 center, double radius, double3 cameraPc) {
-        ImColor8 lineColor = StellariumRenderer.ToLineColor(StellariumRenderer.asterismLineColor, StellariumRenderer.asterismLineOpacity);
+    public static void DrawConstellations(ImDrawListPtr draw_list, Camera camera, double3 center, double radius, double3 cameraPc) {
+        ImColor8 lineColor = StellariumRenderer.ToLineColor(StellariumRenderer.constellationLineColor, StellariumRenderer.constellationLineOpacity);
 
         foreach(ResolvedConstellationSegment segment in resolvedSegments) {
             double3 directionA = GetEffectiveDirection(segment.HipA, segment.A, cameraPc, out bool hiddenA);
@@ -324,7 +325,7 @@ public static class SkyCulturesRenderer {
         }
     }
 
-    public static void DrawAsterismNames(
+    public static void DrawConstellationNames(
         ImDrawListPtr draw_list,
         Camera camera,
         double3 center,
@@ -373,7 +374,7 @@ public static class SkyCulturesRenderer {
         double3 cameraPc) {
         foreach(ResolvedNamedStar namedStar in resolvedNamedStars) {
             if(IsPickerMarked(namedStar.Hip) ||
-                OhMyStarsWindow.TryGetDropdownSelectedStarLabel(out int selectedHip, out _) && selectedHip == namedStar.Hip)
+                OhMyStarsWindow.TryGetSelectionMarker(out int selectedHip, out _) && selectedHip == namedStar.Hip)
                 continue;
 
             double3 direction = GetEffectiveDirection(namedStar.Hip, namedStar.Direction, cameraPc, out bool hidden);
@@ -470,29 +471,41 @@ public static class SkyCulturesRenderer {
         };
     }
 
-    // Draws a single star's name at its catalog position - used for the Information tab's
-    // Proper/Bayer dropdown selection, independent of the active sky culture's asterism labels.
-    // The central star (Sol) has no meaningful catalog direction, so its label is placed at its
-    // real in-game position instead.
-    public static void DrawSelectedDropdownStarName(ImDrawListPtr draw_list, Camera camera, double3 center, double radius) {
-        if(!OhMyStarsWindow.TryGetDropdownSelectedStarLabel(out int hip, out string name))
+    // Draws the shared background marker for the window's current selection (Stars tab star or
+    // Multi tab system primary). Simple style: white name text next to the star, plus the Multi
+    // highlight ring for systems. Draw Arrow style: the same green ring + arrow + name indicator
+    // the confirm picker uses. The central star (Sol) has no meaningful catalog direction, so its
+    // marker is placed at its real in-game position instead (handled by TryGetStarScreen).
+    public static void DrawSelectionMarker(ImDrawListPtr draw_list, Camera camera, double3 center, double radius) {
+        if(!OhMyStarsWindow.TryGetSelectionMarker(out int omsId, out bool multiSystem))
             return;
-        name = BackgroundName(hip);
-        if(name.Length == 0)
-            return;
-        if(IsPickerMarked(hip))
+        if(IsPickerMarked(omsId))
             return;
 
-        if(!TryGetStarScreen(hip, camera, center, radius, GameStarSpace.GetObserverPc(camera), out float2 screen))
+        if(!TryGetStarScreen(omsId, camera, center, radius, GameStarSpace.GetObserverPc(camera), out float2 screen))
             return;
 
-        SkyLabelRenderer.Add(screen + new float2(8f, 0f), white, name, 2);
+        string name = BackgroundName(omsId);
+        if(OhMyStarsWindow.SelectionMarkerArrow) {
+            StarPicker.DrawIndicator(draw_list, screen, name);
+            return;
+        }
+
+        float2 textOffset = new float2(8f, 0f);
+        if(multiSystem) {
+            // Same ring the Multi overlay draws for other systems, in the selected-system color.
+            ImDrawListExtensions.AddCircle(draw_list, screen, MultipleStarView.RingRadius, new ImColor8(0, 0, 0, 180), 0, 3f);
+            ImDrawListExtensions.AddCircle(draw_list, screen, MultipleStarView.RingRadius, new ImColor8(255, 255, 0, 255), 0, 1f);
+            textOffset = new float2(MultipleStarView.RingRadius + 4f, 0f);
+        }
+        if(name.Length > 0)
+            SkyLabelRenderer.Add(screen + textOffset, white, name, 2);
     }
 
-    // The cursor picker draws its own name next to its marker, so the regular label is skipped for that star.
-    private static bool IsPickerMarked(int hip) => StarPicker.Active && hip > 0 && hip == StarPicker.CurrentHip;
+    // The confirm-mode cursor picker draws its own name next to its marker, so the regular label is skipped for that star.
+    private static bool IsPickerMarked(int hip) => StarPicker.Active && StarPicker.ConfirmMode && hip > 0 && hip == StarPicker.CurrentHip;
 
-    // Overlay screen position of a catalog star, if it is currently in view. Mirrors how labels/pointers place stars.
+    // Overlay screen position of a catalog star, if it is currently in view. Mirrors how labels/pointers place stars.    
     public static bool TryGetStarScreen(int hip, Camera camera, double3 center, double radius, double3 cameraPc, out float2 screen) {
         screen = default;
         double3 position;
@@ -522,9 +535,9 @@ public static class SkyCulturesRenderer {
 
     // Finds the catalog star drawn closest to a screen point, within maxPixels. Runs once per click, so a
     // linear scan of the catalog is cheap enough. Ties within a few pixels prefer the brighter star.
-    public static bool TryPickStar(Camera camera, double3 center, double radius, float2 mouse, float maxPixels, out int pickedHip,
+    public static bool TryPickStar(Camera camera, double3 center, double radius, float2 mouse, float maxPixels, out int pickedOmsId,
         Func<int, bool>? canPick = null) {
-        pickedHip = 0;
+        pickedOmsId = 0;
         double3 cameraPc = GameStarSpace.GetObserverPc(camera);
         float bestScore = float.MaxValue;
         float maxSq = maxPixels * maxPixels;
@@ -552,7 +565,7 @@ public static class SkyCulturesRenderer {
 
             if(score < bestScore) {
                 bestScore = score;
-                pickedHip = hip;
+                pickedOmsId = hip;
             }
         }
 
@@ -561,12 +574,76 @@ public static class SkyCulturesRenderer {
             TryGetStarScreen(_centralStarHip, camera, center, radius, cameraPc, out float2 solScreen)) {
             float dx = solScreen.X - mouse.X;
             float dy = solScreen.Y - mouse.Y;
-            if(dx * dx + dy * dy <= maxSq && pickedHip == 0)
-                pickedHip = _centralStarHip;
+            if(dx * dx + dy * dy <= maxSq && pickedOmsId == 0)
+                pickedOmsId = _centralStarHip;
         }
 
-        return pickedHip != 0;
+        return pickedOmsId != 0;
     }
+
+    // A new method try try to improve the star picking performance by avoiding a linear scan method.
+    // Use a spatial index to query only stars near the mouse instead of scanning every star.
+    // Adds using the IGameViewport to project star positions into screen space for the viewport passed to it - for example the one the telescope uses.
+        public static bool TryPickStarFaster(Camera camera, double3 center, double radius, float2 mouse, float maxPixels,  IGameViewport viewport, out int pickedOmsId,
+        Func<int, bool>? canPick = null) {
+        pickedOmsId = 0;
+        double3 cameraPc = GameStarSpace.GetObserverPc(camera);
+        float bestScore = float.PositiveInfinity;
+        float maxSq = maxPixels * maxPixels;
+
+        // makes a blank spatial index first and if it's empty during the foreach then it populates after the first pick
+        // if it's not built yet already make it.
+        HashSet<int> spatialIndex = new HashSet<int>();
+
+        // Runs through the whole hipToDirection.Keys collection to populate the spatial index intelligently by looking at each star's screen position and keeping only stars within maxPixels of the mouse.
+        foreach(int hip in hipToDirection.Keys) {
+            double3 position = hipToDirection[hip] * radius;
+            float2 screen = viewport.GetCamera().EgoToScreen(position);
+
+            float dx = screen.X - mouse.X;
+            float dy = screen.Y - mouse.Y;
+            if(dx * dx + dy * dy <= maxSq)
+                spatialIndex.Add(hip);
+        }
+        // A big slowness to the original method seemed to be TryGetStarScreen, which projects each star into screen space.  Instead this below just gets postion and screen coordinates directly.
+        foreach(int omsId in spatialIndex) {
+            if(canPick is not null && !canPick(omsId))
+                continue;
+            if(!hipToInformation.TryGetValue(omsId, out StarInformation info) ||
+                !float.TryParse(info.Magnitude, NumberStyles.Float, CultureInfo.InvariantCulture, out float mag) ||
+                !float.IsFinite(mag))
+                continue;
+
+            double3 position = hipToDirection[omsId] * radius;
+            float2 screen = viewport.GetCamera().EgoToScreen(position);
+
+            float dx = screen.X - mouse.X;
+            float dy = screen.Y - mouse.Y;
+            float distSq = dx * dx + dy * dy;
+            if(distSq > maxSq)
+                continue;
+
+            float score = MathF.Sqrt(distSq) + mag * 2f;
+            if(score < bestScore) {
+                bestScore = score;
+                pickedOmsId = omsId;
+            }
+        }
+
+        if(_centralStarHip > 0 && !hipToDirection.ContainsKey(_centralStarHip) &&
+            (canPick is null || canPick(_centralStarHip))) {
+            double3 position = hipToDirection[_centralStarHip] * radius;
+            float2 screen = StellariumRenderer.EgoToOverlayScreen(camera, position);
+            float dx = screen.X - mouse.X;
+            float dy = screen.Y - mouse.Y;
+            if(dx * dx + dy * dy <= maxSq && pickedOmsId == 0)
+                pickedOmsId = _centralStarHip;
+        }
+
+        return pickedOmsId != 0;
+    }
+
+
 
     public static bool HasStar(int hip) => hipToDirection.ContainsKey(hip);
 
@@ -685,9 +762,9 @@ public static class SkyCulturesRenderer {
         }
     }
 
-    private static void AddResolvedStarName(int hip, double3 direction, HashSet<int> namedStarHips) {
-        if(namedStarHips.Add(hip) && backgroundNames.TryGetValue(hip, out string? name)) {
-            resolvedNamedStars.Add(new ResolvedNamedStar(hip, name, direction));
+    private static void AddResolvedStarName(int omsId, double3 direction, HashSet<int> namedStarHips) {
+        if(namedStarHips.Add(omsId) && backgroundNames.TryGetValue(omsId, out string? name)) {
+            resolvedNamedStars.Add(new ResolvedNamedStar(omsId, name, direction));
         }
     }
 
@@ -705,30 +782,32 @@ public static class SkyCulturesRenderer {
         _centralStarHip = 0;
 
         foreach(var star in OmsCatalog.Value.Stars.Values.OrderBy(s => s.Role == "P" ? 0 : 1).ThenBy(s => s.Id)) {
-            int hip = checked((int)star.Id);
+
+            int omsId = checked((int)star.Id);
+            // This maps the catalog's internal star ID to its Hipparcos ID when available.  the actualHip variable holds the Hipparcos ID. while hip holds the catalog's internal star ID also referred to as the OMS ID.
             if(int.TryParse(star["hip"], out int actualHip) && actualHip > 0)
-                HipToOms.TryAdd(actualHip, hip);
+                HipToOms.TryAdd(actualHip, omsId);
             string properName = star["proper"];
             string bayerRaw = star["bayer"];
             bool hasProperName = !string.IsNullOrWhiteSpace(properName);
             double? raHours = star.Number("ra"), decDegrees = star.Number("dec");
             if(raHours is >= 0 and < 24 && decDegrees is >= -90 and <= 90)
-                hipToDirection[hip] = StarDirectionConverter.RaDecToDirection(raHours.Value, decDegrees.Value);
+                hipToDirection[omsId] = StarDirectionConverter.RaDecToDirection(raHours.Value, decDegrees.Value);
             if(star.Number("dist") is double distancePc && distancePc > 0 && distancePc < 100000) {
-                hipToInvPc[hip] = (float)(1d / distancePc);
+                hipToInvPc[omsId] = (float)(1d / distancePc);
             }
 
             string displayName = GetDisplayName(
                 properName,
                 star["con"],
                 bayerRaw,
-                hip);
-            hipToName[hip] = displayName;
+                omsId);
+            hipToName[omsId] = displayName;
             string backgroundName = StarDesignations.BackgroundName(star);
             if(backgroundName.Length > 0)
-                backgroundNames[hip] = backgroundName;
-            hipToInformation[hip] = new StarInformation(
-                hip,
+                backgroundNames[omsId] = backgroundName;
+            hipToInformation[omsId] = new StarInformation(
+                omsId,
                 displayName,
                 ExpandBayerDesignation(bayerRaw),
                 star["con"],
@@ -742,7 +821,7 @@ public static class SkyCulturesRenderer {
                 FormatDistanceLightYears(star["dist"]));
 
             if(string.Equals(properName.Trim(), "Sol", StringComparison.OrdinalIgnoreCase)) {
-                _centralStarHip = hip;
+                _centralStarHip = omsId;
             }
         }
         _namedStars = hipToInformation.Values.Where(s => s.HasProperName)
@@ -797,14 +876,14 @@ public static class SkyCulturesRenderer {
 
     private static string ExpandBayerDesignation(string bayer) => StarDesignations.ExpandBayer(bayer);
 
-    private static string GetDisplayName(string properName, string constellation, string bayer, int hip) {
+    private static string GetDisplayName(string properName, string constellation, string bayer, int omsId) {
         if(!string.IsNullOrWhiteSpace(properName))
             return properName;
 
         if(!string.IsNullOrWhiteSpace(bayer))
             return StarDesignations.Bayer(bayer, constellation);
 
-        return $"OMS {hip}";
+        return $"OMS {omsId}";
     }
 
     // Marks a sky culture folder as user-created (editable in the Stars Editor).

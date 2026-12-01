@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Microsoft.VisualBasic.FileIO;
+using System.Numerics;
 
 namespace OhMyStars;
 
@@ -82,7 +83,7 @@ internal sealed class MultipleStarCatalog {
     public IReadOnlyList<System> Systems { get; }
     public IReadOnlyDictionary<long, Star> Stars { get; }
     public IReadOnlySet<long> DefinitivelyCorrectPrimaries { get; }
-#if DEBUG
+#if OMS_DEV_REVIEWS
     internal sealed record ComponentReview(string DesiredType, string Notes);
     public static readonly (string Type, string Label)[] ComponentReviewTypes = [
         ("S", "S - Single"), ("P", "P - Primary"), ("C", "C - Companion"), ("V", "V - Visual"),
@@ -191,7 +192,7 @@ internal sealed class MultipleStarCatalog {
         foreach(string required in new[] { "oms_id", "system_id", "primary_oms_id", "component", "component_label",
             "ra", "dec", "mag", "absmag", "ci", "dist", "hip", "hd", "h", "stf", "stt", "bds", "wds_id",
             "proper", "bayer", "con", "spect", "radec_source", "relationships", "theta_deg", "rho_arcsec",
-            "measurement_year", "wds_source_line", "mag_src", "pmra", "pmdec",
+            "measurement_year", "wds_source_line", "mag_src", "rv","pmra", "pmdec", "vx", "vy", "vz",
             "id", "tyc", "gaia", "hyg", "hr", "gl", "flam", "bu" }) {
             if(!columns.ContainsKey(required))
                 throw new InvalidDataException($"Curated catalog is missing '{required}'. Regenerate with the current CatalogBuilder.");
@@ -215,7 +216,7 @@ internal sealed class MultipleStarCatalog {
                 throw new InvalidDataException($"Invalid group for OMS {id}.");
             if(!groups.TryGetValue(system, out var members))
                 groups[system] = members = new();
-            foreach(string numeric in new[] { "ra", "dec", "mag", "absmag", "ci", "dist", "pmra", "pmdec" })
+            foreach(string numeric in new[] { "ra", "dec", "mag", "absmag", "ci", "dist", "rv","pmra", "pmdec", "vx", "vy", "vz" })
                 star.Number(numeric);
             members.Add(star);
         }
@@ -268,7 +269,7 @@ internal sealed class MultipleStarCatalog {
             }
         }
         var catalog = new MultipleStarCatalog(systems.OrderBy(s => s.Primary.Id).ToArray(), stars, definitivePrimaries);
-#if DEBUG
+#if OMS_DEV_REVIEWS
         catalog._approvalOverridesPath = approvalOverridesPath;
         if(approvalOverridesPath is not null && File.Exists(approvalOverridesPath)) {
             using TextFieldParser overrides = new(approvalOverridesPath) {
@@ -462,19 +463,42 @@ internal sealed class MultipleStarCatalog {
             size * 0.5 - (offset.North - pan.North) * scale);
     }
 
-    public static (double? Ra, double? Dec) RelativeProperMotion(Star star, Star primary) {
-        if(ReferenceEquals(star, primary))
-            return (null, null);
-        return (star.Number("pmra") - primary.Number("pmra"),
-            star.Number("pmdec") - primary.Number("pmdec"));
-    }
-
+    // Tries to figure the relative motion between the two stars (companion and primary)
+    // In the AT-HYG 4.0 catalog - vx, vy, and vz are velocity components in km/s.  Now using this instead of pmra/pmdec.
+    // (AT-HYG switched the Cartesian velocities to km/s; the older HYG catalog used parsecs/year.)
     public static double? RelativeProperMotionMagnitude(Star star, Star primary) {
-        var motion = RelativeProperMotion(star, primary);
-        if(motion.Ra is double ra && motion.Dec is double dec)
-            return Math.Sqrt(ra * ra + dec * dec);
-        return motion.Ra is double onlyRa ? Math.Abs(onlyRa) :
-            motion.Dec is double onlyDec ? Math.Abs(onlyDec) : null;
+        // If the companion is the primary star, there is no relative motion.
+        if(ReferenceEquals(star, primary))
+            return null;
+        var motion = (vx: star.Number("vx") - primary.Number("vx"),
+            vy: star.Number("vy") - primary.Number("vy"),
+            vz: star.Number("vz") - primary.Number("vz"));
+
+        // If motion has all 3 velocity components, calculate the magnitude of the 3D velocity difference.
+        if(motion.vx is double vx && motion.vy is double vy && motion.vz is double vz)
+            {Vector3 exampleStar = new Vector3((float)star.Number("vx")!.Value,
+                (float)star.Number("vy")!.Value, (float)star.Number("vz")!.Value);
+            Vector3 examplePrimary = new Vector3((float)primary.Number("vx")!.Value,
+                (float)primary.Number("vy")!.Value, (float)primary.Number("vz")!.Value);
+
+            return (exampleStar - examplePrimary).Length();
+        }
+        // If we got here then at least one velocity component is missing, try to get the relative pm using pmra, pmdec, radial velocity (rv), and distance.  The math is different because proper motions are angular rates and must be converted to linear velocities using each star's distance.
+        // dist is in parsecs and pmra/pmdec are milliarcseconds/year (per catalogs/README.md), so each star's
+        // own pm is scaled by its own distance: tangential km/s = 4.74047 * pm(arcsec/yr) * dist(pc).
+        static double? Tangential(Star s, string pm) =>
+            s.Number(pm) / 1000d * s.Number("dist") * 4.74047;
+
+        if(Tangential(star, "pmra") - Tangential(primary, "pmra") is double deltaRa &&
+            Tangential(star, "pmdec") - Tangential(primary, "pmdec") is double deltaDec) {
+            // Include the radial term only when both radial velocities are recorded;
+            // otherwise report the tangential-only relative speed.
+            double radialSquared = star.Number("rv") - primary.Number("rv") is double deltaRv
+                ? deltaRv * deltaRv : 0d;
+            return Math.Sqrt(deltaRa * deltaRa + deltaDec * deltaDec + radialSquared);
+        }
+
+        return null;
     }
 
     public static long? PickNearest(IEnumerable<Target> targets, float x, float y, float radius) {

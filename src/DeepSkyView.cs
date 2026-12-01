@@ -6,7 +6,6 @@ using System.Globalization;
 namespace OhMyStars;
 
 internal static class DeepSkyView {
-    private const string PickerOwner = "DeepSky";
     private const float RingRadius = 8f;
     private static readonly ImInputString SearchBuffer = new(256);
     private static readonly List<MultipleStarCatalog.Target> Targets = [];
@@ -75,7 +74,30 @@ internal static class DeepSkyView {
     public static DeepSkySettings Settings = new();
     
     public static bool TabVisible;
-    public static bool IsMousePickerActive => StarPicker.IsActiveFor(PickerOwner);
+
+    // Deep-sky pick and selection for the window's unified mouse picker.
+    internal static long? PickObject(float2 mouse) =>
+        DeepSkyOutlineRenderer.Pick(
+            MultipleStarCatalog.PickNearest(Targets, mouse.X, mouse.Y, RingRadius), mouse);
+
+    internal static void SetSelectedFromPick(long id) {
+        if(_entries.TryGetValue(id, out var entry))
+            _selected = entry;
+    }
+
+    // Label of the selected deep-sky object plus its classification, identifiers and apparent
+    // magnitude (the same lines the Deep Sky tab details show) for the Telescope tab readout:
+    // large object label first, then its constellation.
+    internal static void DrawTelescopeReadout() {
+        if(_selected is not { } entry)
+            return;
+        OhMyStarsWindow.DrawTelescopeHeader(entry.Label);
+        OhMyStarsWindow.DrawConstellationHeader(entry["Const"]);
+        var details = entry.DisplayDetails;
+        ImGui.Text(details.Type);
+        ImGui.TextWrapped(details.Identifiers);
+        ImGui.TextWrapped(details.ApparentMagnitude);
+    }
 
     public static bool TryGetSelectedDirection(out double3 direction) {
         direction = default;
@@ -172,7 +194,6 @@ internal static class DeepSkyView {
         ImGui.Text(_resultCount);
         ImGui.Separator();
         DrawOverlayControls();
-        KeepMousePicker();
         ImGui.Separator();
         DrawDetails();
     }
@@ -181,7 +202,7 @@ internal static class DeepSkyView {
         // makes a button as a master toggle to show objects to the background at all based on the current settings
         // uses the same button as in the DrawTopBarToggle in OhMyStarsWindow.cs
 
-        if(OhMyStarsWindow.DrawTopBarToggle("Show deep sky objects", Settings.ShowHighlightCircles))
+        if(OhMyStarsWindow.DrawCustomButton("Show deep sky objects", Settings.ShowHighlightCircles))
             Settings.ShowHighlightCircles = !Settings.ShowHighlightCircles;
 
 
@@ -265,23 +286,6 @@ internal static class DeepSkyView {
         _pendingSettingsSave = false;
     }
 
-    private static void KeepMousePicker() {
-        if(!OhMyStarsWindow.MousePointerEnabled || StarsEditWindow.VanillaMode) {
-            if(IsMousePickerActive)
-                StarPicker.Cancel();
-            return;
-        }
-        if(!StarPicker.Active || IsMousePickerActive || StarPicker.IsActiveFor("StarsMouse") ||
-            MultipleStarView.IsMousePickerActive) {
-            if(!IsMousePickerActive)
-                StarPicker.StartCustom(PickerOwner,
-                    mouse => DeepSkyOutlineRenderer.Pick(
-                        MultipleStarCatalog.PickNearest(Targets, mouse.X, mouse.Y, RingRadius), mouse),
-                    id => _selected = _entries[id]);
-            StarPicker.KeepAlive(PickerOwner);
-        }
-    }
-
     private static void DrawDetails() {
         if(_selected is not { } entry) {
             ImGui.TextWrapped("Select a catalog entry above, or enable an object type and click one of its rings in the sky.");
@@ -343,7 +347,9 @@ internal static class DeepSkyView {
             }
             _alignment = alignment;
         }
-        bool collectTargets = TabVisible && IsMousePickerActive;
+        // The telescope crosshair also picks at the viewport center, so keep collecting targets
+        // while it is live even if mouse clicking is disabled.
+        bool collectTargets = TabVisible && (OhMyStarsWindow.IsWindowPickerActive || TelescopeView.CrosshairPicking);
         DeepSkyOutlineRenderer.Draw(draw, camera, center, radius, _catalog!, Settings, collectTargets, _selected?.Id);
         foreach(var (entry, direction, control) in _markers) {
             double3 position = center + direction * radius;

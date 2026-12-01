@@ -76,12 +76,12 @@ Check(StarDesignations.CatalogIdentifier("hd", "HD", "5005") == "HD 5005", "HD d
 Check(StarDesignations.CatalogIdentifier("bds", "BDS", "455") == "BDS:455", "Other identifier displays unchanged.");
 MultipleStarCatalog.Star HeaderStar(string proper = "", string flam = "", string bayer = "",
     string bu = "", string hd = "", string stf = "", string stt = "", string hip = "", string oms = "",
-    string gaia = "") {
+    string gaia = "", string hyg = "", string tyc = "") {
     string[] columns = ["proper", "bayer", "con", .. CatalogIdentifiers.Catalogs.Select(c => c.Column)];
     string[] fields = columns.Select(column => column switch {
         "proper" => proper, "flam" => flam, "bayer" => bayer, "con" => "Lyr",
         "bu" => bu, "hd" => hd, "stf" => stf, "stt" => stt, "hip" => hip,
-        "oms_id" => oms, "gaia" => gaia, _ => ""
+        "oms_id" => oms, "gaia" => gaia, "hyg" => hyg, "tyc" => tyc, _ => ""
     }).ToArray();
     return new(fields,
         columns.Select((name, index) => (name, index)).ToDictionary(p => p.name, p => p.index));
@@ -137,8 +137,10 @@ Check(StarDesignations.BackgroundName(HeaderStar(proper: "Vega", bayer: "Alp", f
     StarDesignations.BackgroundName(HeaderStar(stt: "STT2", bu: "1", hd: "5005")) == "O. Struve 2" &&
     StarDesignations.BackgroundName(HeaderStar(bu: "1", hd: "5005")) == "Burnham 1" &&
     StarDesignations.BackgroundName(HeaderStar(hd: "5005")) == "HD 5005" &&
-    StarDesignations.BackgroundName(HeaderStar(oms: "700", hip: "123")) == "",
-    "Background names use exactly one preferred designation and never fall back to OMS/HIP.");
+    StarDesignations.BackgroundName(HeaderStar(hyg: "42", tyc: "1-2-3", oms: "700")) == "AT-HYG:42" &&
+    StarDesignations.BackgroundName(HeaderStar(tyc: "1-2-3", oms: "700")) == "Tycho:1-2-3" &&
+    StarDesignations.BackgroundName(HeaderStar(oms: "700", hip: "123")) == "OMS 700",
+    "Background names use exactly one preferred designation, extend through AT-HYG and Tycho, and end at the OMS fallback (never HIP).");
 string[] constellationCodes = ("And Ant Aps Aqr Aql Ara Ari Aur Boo Cae Cam Cnc CVn CMa CMi Cap Car Cas Cen Cep Cet Cha Cir Col Com CrA CrB Crv Crt Cru " +
     "Cyg Del Dor Dra Equ Eri For Gem Gru Her Hor Hya Hyi Ind Lac Leo LMi Lep Lib Lup Lyn Lyr Men Mic Mon Mus Nor Oct Oph Ori Pav Peg Per Phe Pic Psc PsA " +
     "Pup Pyx Ret Sge Sgr Sco Scl Sct Ser Sex Tau Tel Tri TrA Tuc UMa UMi Vel Vir Vol Vul").Split(' ');
@@ -231,7 +233,7 @@ string approvalTemp = temp + ".approvals.csv";
 string blockedApprovalPath = temp + ".blocked";
 try {
     string[] header = ("oms_id,system_id,primary_oms_id,component,component_label,ra,dec,mag,absmag,ci,dist,hip,hd,h,stf,stt,bds,wds_id," +
-        "proper,bayer,con,spect,radec_source,relationships,theta_deg,rho_arcsec,measurement_year,wds_source_line,mag_src,pmra,pmdec,id,tyc,gaia,hyg,hr,gl,flam,bu").Split(',');
+        "proper,bayer,con,spect,radec_source,relationships,theta_deg,rho_arcsec,measurement_year,wds_source_line,mag_src,rv,pmra,pmdec,vx,vy,vz,id,tyc,gaia,hyg,hr,gl,flam,bu").Split(',');
     string Row(long id, string label, string relationships, string theta, string rho, string years, string lines) {
         string[] values = Enumerable.Repeat("", header.Length).ToArray();
         void Set(string name, string value) => values[Array.IndexOf(header, name)] = value;
@@ -275,7 +277,7 @@ try {
     try { MultipleStarCatalog.Load(temp, reviewTemp); }
     catch(InvalidDataException) { badReviewHeader = true; }
     Check(badReviewHeader, "Malformed review header is rejected.");
-#if DEBUG
+#if OMS_DEV_REVIEWS
     File.WriteAllLines(reviewTemp, ["primary_oms_id,wds_id,name", "1,00001+0000,Reviewed fixture"]);
     string originalReviews = File.ReadAllText(reviewTemp);
     var editableReviews = MultipleStarCatalog.Load(temp, reviewTemp, approvalTemp);
@@ -601,32 +603,40 @@ try {
     Check(system.Members.Single(s => s.Label == "C").ListLabel == "C",
         "Non-WDS positions must not receive a provenance asterisk.");
     Check(system.Primary.Label == "A", "Provenance marker must not alter geometry or component identifiers.");
-    Check(MultipleStarCatalog.RelativeProperMotion(system.Primary, system.Primary) == (null, null),
-        "Primary proper motion must not be displayed.");
-    Check(MultipleStarCatalog.RelativeProperMotion(system.Members.Single(s => s.Label == "B"), system.Primary) == (3d, -2d),
-        "Visual motion must be component minus primary.");
-    Check(MultipleStarCatalog.RelativeProperMotion(system.Members.Single(s => s.Label == "C"), system.Primary) == (3d, null),
-        "Missing motion axis must not be treated as zero.");
-    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(system.Primary, system.Primary) is null &&
-        MultipleStarCatalog.RelativeProperMotionMagnitude(system.Members.Single(s => s.Label == "B"), system.Primary)
-            is double combinedMotion && Math.Abs(combinedMotion - Math.Sqrt(13)) < 1e-9 &&
-        MultipleStarCatalog.RelativeProperMotionMagnitude(system.Members.Single(s => s.Label == "C"), system.Primary) == 3,
-        "Relative motion magnitude combines both recorded axes, uses a lone axis, and omits unavailable motion.");
-    MultipleStarCatalog.Star MotionStar(string role, string ra, string dec) {
-        string[] names = ["component", "pmra", "pmdec"];
-        return new([role, ra, dec], names.Select((name, index) => (name, index))
+    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(system.Primary, system.Primary) is null,
+        "Primary relative velocity must not be displayed.");
+    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(system.Members.Single(s => s.Label == "B"), system.Primary) is null &&
+        MultipleStarCatalog.RelativeProperMotionMagnitude(system.Members.Single(s => s.Label == "C"), system.Primary) is null,
+        "Proper motion without distances or Cartesian velocities must not fabricate a relative velocity.");
+    MultipleStarCatalog.Star MotionStar(string role, string vx, string vy, string vz,
+        string pmra = "", string pmdec = "", string rv = "", string dist = "") {
+        string[] names = ["component", "vx", "vy", "vz", "pmra", "pmdec", "rv", "dist"];
+        return new([role, vx, vy, vz, pmra, pmdec, rv, dist], names.Select((name, index) => (name, index))
             .ToDictionary(item => item.name, item => item.index));
     }
-    var motionPrimary = MotionStar("P", "0", "0");
-    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(MotionStar("V", "-6", ""), motionPrimary) == 6 &&
-        MultipleStarCatalog.RelativeProperMotionMagnitude(MotionStar("Q", "", "-8"), motionPrimary) == 8 &&
-        MultipleStarCatalog.RelativeProperMotionMagnitude(MotionStar("V", "0", "0"), motionPrimary) == 0 &&
-        MultipleStarCatalog.RelativeProperMotionMagnitude(MotionStar("C", "6", "8"), motionPrimary) == 10 &&
-        MultipleStarCatalog.RelativeProperMotionMagnitude(MotionStar("U", "", ""), motionPrimary) is null,
-        "Relative motion is available regardless of component category, with lone axes and zero handled.");
-    Check(system.Members.Single(s => s.Label == "E").Role == "Q" &&
-        MultipleStarCatalog.RelativeProperMotion(system.Members.Single(s => s.Label == "E"), system.Primary) == (3d, -2d),
-        "Q accepted and retains Visual relative-motion behavior.");
+    var motionPrimary = MotionStar("P", "0", "0", "0", pmra: "0", pmdec: "0", rv: "0", dist: "10");
+    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(MotionStar("C", "3", "-2", "6"), motionPrimary) == 7 &&
+        MultipleStarCatalog.RelativeProperMotionMagnitude(MotionStar("V", "0", "0", "0"), motionPrimary) == 0,
+        "Full Cartesian velocities give the 3D relative speed in km/s regardless of category.");
+    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(
+            MotionStar("Q", "3", "-2", "", pmra: "1000", pmdec: "0", dist: "10"), motionPrimary)
+            is double tangential && Math.Abs(tangential - 47.4047) < 1e-6,
+        "A missing Cartesian component falls back to per-star tangential velocity from pm and own distance.");
+    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(
+            MotionStar("V", "", "", "", pmra: "0", pmdec: "0", rv: "5", dist: "10"), motionPrimary) == 5,
+        "The radial velocity term is included when both stars record rv.");
+    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(
+            MotionStar("C", "", "", "", pmra: "0", pmdec: "100", rv: "0", dist: "20"), motionPrimary)
+            is double scaled && Math.Abs(scaled - 9.48094) < 1e-5,
+        "Each star's pm is scaled by its own distance, not a shared or differenced distance.");
+    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(
+            MotionStar("V", "", "", "", pmra: "1000", dist: "10"), motionPrimary) is null &&
+        MultipleStarCatalog.RelativeProperMotionMagnitude(
+            MotionStar("V", "", "", "", pmra: "1000", pmdec: "0"), motionPrimary) is null &&
+        MultipleStarCatalog.RelativeProperMotionMagnitude(MotionStar("U", "", "", ""), motionPrimary) is null,
+        "Missing motion axes or distances must not be treated as zero.");
+    Check(system.Members.Single(s => s.Label == "E").Role == "Q",
+        "Q accepted as a component category.");
     Check(system.Members.Single(s => s.Label == "E").RelationshipDisplay == "(Visual ?)" &&
         system.Members.Single(s => s.Label == "B").RelationshipDisplay == "(Visual)",
         "Q and V must display Visual ? and Visual respectively.");
@@ -737,8 +747,8 @@ try {
     companionFields[Array.IndexOf(header, "component")] = "C";
     var companion = new MultipleStarCatalog.Star(companionFields,
         header.Select((name, index) => (name, index)).ToDictionary(p => p.name, p => p.index));
-    Check(MultipleStarCatalog.RelativeProperMotion(companion, system.Primary) == (null, null),
-        "True companion proper motion must not be displayed.");
+    Check(MultipleStarCatalog.RelativeProperMotionMagnitude(companion, system.Primary) is null,
+        "Unknown kinematics must not invent a relative velocity.");
     var layout = MultipleStarCatalog.Layout(system, approximateGroups: false);
     Check(layout["A"] == new MultipleStarCatalog.Offset(0, 0), "Primary not centered.");
     Check(Math.Abs(layout["B"].East - 20) < 1e-9 && Math.Abs(layout["B"].North) < 1e-9, "Theta orientation/latest measurement.");
@@ -870,30 +880,8 @@ try {
         var timer = System.Diagnostics.Stopwatch.StartNew();
         var real = MultipleStarCatalog.Load(args[0],
             Path.Combine(Path.GetDirectoryName(Path.GetFullPath(args[0]))!, "definitively-correct-systems.csv"));
-        Check(real.DefinitivelyCorrectPrimaries.IsSupersetOf(
-            [104412L, 84638L, 316359L, 54185L, 182054L, 27142L, 228978L, 57654L, 181816L, 160137L]),
-            "The original ten user-reviewed primaries remain marked (alongside bulk-imported approvals), with corrected HD 98800 identity.");
-        foreach(var (primaryId, physical) in new (long, string[])[] {
-            (104412, ["B"]), (84638, ["B"]), (316359, ["C"]),
-            (54185, []), (182054, []), (57654, ["Ab", "H", "L"])
-        }) {
-            var reviewed = real.Systems.Single(s => s.Primary.Id == primaryId);
-            Check(reviewed.Primary.Role == "P" &&
-                reviewed.Members.Where(s => s.Id != primaryId)
-                    .All(s => s.Role == (physical.Contains(s.Label) ? "C" : "V")) &&
-                physical.All(label => reviewed.Members.Any(s => s.Label == label)),
-                $"Reviewed OMS {primaryId} keeps P and exactly the requested physical companions; others are Visual.");
-        }
-        foreach(var (primaryId, visualLabels) in new (long, string[])[] {
-            (27142, ["C", "D"]), (228978, ["D"]),
-            (181816, ["D", "E", "F", "G", "H"]), (160137, ["C"])
-        }) {
-            var reviewed = real.Systems.Single(s => s.Primary.Id == primaryId);
-            Check(visualLabels.All(label => reviewed.Members.Single(s => s.Label == label).Role == "V"),
-                $"Reviewed OMS {primaryId} has the requested Visual components.");
-            Check(reviewed.Members.Where(s => s.Id != primaryId && !visualLabels.Contains(s.Label)).All(s => s.Role == "C"),
-                $"Other physical companions of OMS {primaryId} are preserved.");
-        }
+        Check(real.DefinitivelyCorrectPrimaries.Count == 0,
+            "Velocity-scheme clean slate: no shipped definitive approvals remain.");
         var capella = real.Systems.Single(s => s.Primary.Id == 57654);
         Check(!real.Stars.ContainsKey(373780) && !real.Stars.ContainsKey(373781) &&
             !capella.Members.Any(s => s.Label is "O" or "P") &&
@@ -902,9 +890,9 @@ try {
         var registry = File.ReadLines(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(args[0]))!, "identity-registry.csv"));
         Check(registry.Contains("WDS:05167+4600:O,373780") && registry.Contains("WDS:05167+4600:P,373781"),
             "Suppressed Capella O/P identities stay reserved, not recycled.");
-        Check(real.Systems.Single(s => s.Primary.Id == 160139).Members.Single(s => s.Label == "B").Role == "C",
-            "Unrelated OMS 160139 is unchanged.");
-        Console.WriteLine("Definitive review checks passed: ten primary identities, exact component roles, Capella suppression and reserved IDs.");
+        Check(capella.Members.Where(s => s.Label is "Ab" or "H" or "L").All(s => s.Role == "C"),
+            "Capella curated physical components stay C under the velocity scheme.");
+        Console.WriteLine("Clean-slate review checks passed: empty approvals, Capella suppression and reserved IDs.");
         if(args.Contains("--reviewed-systems-only"))
             return;
         if(args.Contains("--benchmark-search")) {

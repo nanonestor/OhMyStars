@@ -1842,7 +1842,7 @@ internal static partial class StarsEditWindow
 		new ChoicePopup(
 			"Non-OhMyStars Binary",
 			$"'{fileName}' is not an Oh My Stars formatted binary (no '{Path.GetFileName(StarIdentityFile.GetSisterPath(entry.FullPath))}' identity file next to it).\n\n" +
-			"Loading it will disable the mod's features: constellation/asterism lines, star and constellation labels, pointers, navball markers, and the brightness/color edits. " +
+			"Loading it will disable the mod's features: constellation lines, star and constellation labels, pointers, navball markers, and the brightness/color edits. " +
 			"Stars will be shown the game's normal way until only Oh My Stars formatted binaries are selected again.\n\nEnable it anyway?",
 			("ENABLE", () =>
 			{

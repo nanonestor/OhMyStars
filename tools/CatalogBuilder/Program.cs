@@ -374,6 +374,7 @@ internal sealed partial class Builder(string root, string output)
     private readonly Dictionary<string, long> _counts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _registry = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Wds, string Label), (long ComponentId, string Desired)> _userReviews = new();
+    private readonly Dictionary<(string Wds, string Label), (long ComponentId, string Desired)> _fallbackReviews = new();
     private readonly HashSet<(string Wds, string Label)> _userReviewsApplied = [];
     private readonly HashSet<long> _lockedRoles = [];
     private string[] _header = [];
@@ -403,6 +404,7 @@ internal sealed partial class Builder(string root, string output)
         Directory.CreateDirectory(output);
         LoadRegistry();
         LoadUserReviews();
+        LoadVelocityFallbackReviews();
         LoadNotesAndAliases();
         LoadMatchingIdentities();
         Console.WriteLine("Indexing full AT-HYG 4.0 and selecting magnitude <= 10...");
@@ -1110,22 +1112,48 @@ internal sealed partial class Builder(string root, string output)
         Star primary = star.System.Primary;
         var own = EffectiveMotion(Program.Number(Field(star.Fields, "pmra")), Program.Number(Field(star.Fields, "pmdec")), star.Component, star.System.Pairs);
         var main = EffectiveMotion(Program.Number(Field(primary.Fields, "pmra")), Program.Number(Field(primary.Fields, "pmdec")), primary.Component, star.System.Pairs);
-        // User-specified kinematic rules for unreviewed components: a relative
-        // tangential velocity above 75 km/s marks an unbound visual alignment,
-        // and separations under 10 arcseconds are companions otherwise.
-        double? velocity = RelativeTangentialVelocityKms(own.Ra, own.Dec, main.Ra, main.Dec,
-            Program.Number(Field(primary.Fields, "dist")), Program.Number(Field(star.Fields, "dist")));
-        if (velocity is > 75.0)
+        // User-specified velocity scheme for unreviewed components, from the relative space
+        // velocity versus the primary. ORB6-supported pairs are additionally promoted to C
+        // afterwards regardless of velocity:
+        //   < 10 km/s                        -> C regardless of separation
+        //   10-20 km/s within 10 arcsec rho  -> Q
+        //   10-20 km/s outside 10 arcsec rho -> V
+        //   >= 20 km/s                       -> V
+        double? velocity = RelativeVelocityKms(Kinematics(star, own), Kinematics(primary, main));
+        if (velocity is double kms)
         {
-            _lockedRoles.Add(star.OmsId);
-            Count("kinematic_rule_visual");
+            if (kms < 10.0)
+            {
+                Count("velocity_rule_companion");
+                return "C";
+            }
+            if (kms >= 20.0)
+            {
+                Count("velocity_rule_visual_fast");
+                return "V";
+            }
+            double? rho = SeparationFromPrimary(star.System.Pairs, l => star.System.Hierarchy!.Leaves(l),
+                    primary.Component, star.Component)
+                ?? AngularSeparationArcsec(
+                    Program.Number(Field(star.Fields, "ra")), Program.Number(Field(star.Fields, "dec")),
+                    Program.Number(Field(primary.Fields, "ra")), Program.Number(Field(primary.Fields, "dec")));
+            if (rho is <= 10.0 or null)
+            {
+                Count("velocity_rule_questionable");
+                return "Q";
+            }
+            Count("velocity_rule_visual_separation");
             return "V";
         }
-        if (SeparationFromPrimary(star.System.Pairs, l => star.System.Hierarchy!.Leaves(l),
-                primary.Component, star.Component) is < 10.0)
+        // Unknown relative velocity: the desired types preserved from the user's earlier
+        // component reviews decide first, then the original default rules.
+        if (_fallbackReviews.TryGetValue((star.System.Wds, star.Component), out var fallback))
         {
-            Count("kinematic_rule_companion");
-            return "C";
+            if (fallback.ComponentId != star.OmsId)
+                throw new InvalidDataException($"Velocity fallback review identity mismatch for {star.System.Wds} {star.Component}: " +
+                    $"review OMS {fallback.ComponentId} versus catalog OMS {star.OmsId}");
+            Count("velocity_fallback_review_applied");
+            return fallback.Desired;
         }
         if (star.System.QuestionableLabels.Contains(star.Component)) return "Q";
         if (star.System.VisualLabels.Contains(star.Component))
@@ -1138,31 +1166,73 @@ internal sealed partial class Builder(string root, string output)
     // (after P) and protected from ORB6 promotion.
     private void LoadUserReviews()
     {
-        string path = Path.Combine(output, "user-component-reviews.csv");
+        LoadReviewFile("user-component-reviews.csv", _userReviews);
+        Console.WriteLine($"Loaded {_userReviews.Count:N0} user component reviews.");
+    }
+
+    // Loads catalogs/velocity-fallback-reviews.csv: the desired component types preserved from
+    // the user's pre-velocity-scheme reviews, applied only when a component's relative velocity
+    // cannot be computed.
+    private void LoadVelocityFallbackReviews()
+    {
+        LoadReviewFile("velocity-fallback-reviews.csv", _fallbackReviews);
+        Console.WriteLine($"Loaded {_fallbackReviews.Count:N0} velocity fallback reviews.");
+    }
+
+    private void LoadReviewFile(string fileName, Dictionary<(string Wds, string Label), (long ComponentId, string Desired)> target)
+    {
+        string path = Path.Combine(output, fileName);
         if (!File.Exists(path)) return;
         foreach (string line in File.ReadLines(path).Skip(1))
         {
             string[] r = Csv.Parse(line);
-            if (r.Length < 7) throw new InvalidDataException("Malformed user component review row: " + line);
+            if (r.Length < 7) throw new InvalidDataException($"Malformed {fileName} row: " + line);
             if (r[5] is not ("S" or "P" or "C" or "V" or "Q" or "U"))
-                throw new InvalidDataException($"Unsupported user review type '{r[5]}' for {r[1]} {r[3]}");
-            _userReviews[(r[1], r[3])] = (long.Parse(r[2], Program.Invariant), r[5]);
+                throw new InvalidDataException($"Unsupported review type '{r[5]}' for {r[1]} {r[3]} in {fileName}");
+            target[(r[1], r[3])] = (long.Parse(r[2], Program.Invariant), r[5]);
         }
-        Console.WriteLine($"Loaded {_userReviews.Count:N0} user component reviews.");
     }
 
-    // Relative tangential velocity between a component and its primary from
-    // their proper-motion difference (mas/yr) at the system's distance (pc):
-    // v_t [km/s] = 4.740470 * delta_mu [arcsec/yr] * distance [pc].
-    internal static double? RelativeTangentialVelocityKms(double? ra, double? dec,
-        double? primaryRa, double? primaryDec, double? primaryDistance, double? starDistance)
+    internal readonly record struct KinematicState(double? Vx, double? Vy, double? Vz,
+        double? PmRa, double? PmDec, double? Rv, double? Dist);
+
+    private KinematicState Kinematics(Star star, (double? Ra, double? Dec) effectiveMotion) => new(
+        Program.Number(Field(star.Fields, "vx")), Program.Number(Field(star.Fields, "vy")),
+        Program.Number(Field(star.Fields, "vz")), effectiveMotion.Ra, effectiveMotion.Dec,
+        Program.Number(Field(star.Fields, "rv")), Program.Number(Field(star.Fields, "dist")));
+
+    // Relative space velocity between a component and its primary in km/s, matching the mod's
+    // MultipleStarCatalog.RelativeProperMotionMagnitude: the 3D difference of the AT-HYG
+    // Cartesian velocities (km/s) when both stars have all three components; otherwise each
+    // star's own tangential velocity from its proper motion (mas/yr) and its own distance (pc),
+    // plus the radial-velocity term when both are recorded.
+    internal static double? RelativeVelocityKms(KinematicState star, KinematicState primary)
     {
-        if (ra is not double r || dec is not double d0 ||
-            primaryRa is not double pr || primaryDec is not double pd) return null;
-        double? distance = primaryDistance is > 0 ? primaryDistance : starDistance;
-        if (distance is not double dist || dist <= 0) return null;
-        double masPerYear = Math.Sqrt((r - pr) * (r - pr) + (d0 - pd) * (d0 - pd));
-        return 4.740470 * (masPerYear / 1000.0) * dist;
+        if (star.Vx - primary.Vx is double deltaVx && star.Vy - primary.Vy is double deltaVy &&
+            star.Vz - primary.Vz is double deltaVz)
+            return Math.Sqrt(deltaVx * deltaVx + deltaVy * deltaVy + deltaVz * deltaVz);
+        static double? Tangential(double? pm, double? dist) => pm / 1000.0 * dist * 4.740470;
+        if (Tangential(star.PmRa, star.Dist) - Tangential(primary.PmRa, primary.Dist) is double deltaRa &&
+            Tangential(star.PmDec, star.Dist) - Tangential(primary.PmDec, primary.Dist) is double deltaDec)
+        {
+            double radialSquared = star.Rv - primary.Rv is double deltaRv ? deltaRv * deltaRv : 0.0;
+            return Math.Sqrt(deltaRa * deltaRa + deltaDec * deltaDec + radialSquared);
+        }
+        return null;
+    }
+
+    // Angular separation between two catalog positions (RA hours / Dec degrees) in arcseconds,
+    // used when a component in the 10-20 km/s band has no primary-anchored measured rho.
+    internal static double? AngularSeparationArcsec(double? raHours, double? decDegrees,
+        double? primaryRaHours, double? primaryDecDegrees)
+    {
+        if (raHours is not double ra || decDegrees is not double dec ||
+            primaryRaHours is not double primaryRa || primaryDecDegrees is not double primaryDec) return null;
+        const double toRadians = Math.PI / 180.0;
+        double a1 = ra * 15.0 * toRadians, d1 = dec * toRadians;
+        double a2 = primaryRa * 15.0 * toRadians, d2 = primaryDec * toRadians;
+        double cosine = Math.Sin(d1) * Math.Sin(d2) + Math.Cos(d1) * Math.Cos(d2) * Math.Cos(a1 - a2);
+        return Math.Acos(Math.Clamp(cosine, -1.0, 1.0)) / toRadians * 3600.0;
     }
 
     // Most recent measured separation of a component from the system primary,
@@ -1319,12 +1389,13 @@ internal sealed partial class Builder(string root, string output)
             curated_iota_cassiopeiae = "WDS 02291+6724: retain AT40:188568 as Aa, CHR6 Ab and separate STF262 B; BC row DM identifies A/system, not B, so do not enrich B with A's HD and discard it as a duplicate. Ab/B/Ca/Cb are physical C; D is user-curated optical V, outside the physical quintuple. Preserve all WDS pair measurements and stable identities.",
             curated_alpha_centauri = "WDS 14396-6050: A=AT40:1455072 (Rigil Kentaurus), B=AT40:1455030 (Toliman), C=AT40:1440825 (Proxima Centauri). Exclude SCZ1 Ca-Cb, explicitly rejected as not a binary in WDS notes (Tok2014d). Preserve source astrometry, photometry, spectra and stable OMS identities; read the full precise separation field, including AC=7960.200 arcseconds.",
             curated_review_batch = "User-reviewed Procyon, Sirius, Delta Cephei, Almaaz, Spica, Polaris, Gliese 667, Capella, Mizar and HD 98800 component roles override automatic motion/optical/ORB6 classification. Primary P is retained. Capella HEL1 O/P entries are suppressed by request, not asserted to be verified duplicates; their OMS IDs stay reserved. HD 98800 is OMS 160137, not unrelated OMS 160139. See oms-notes.txt and definitively-correct-systems.csv.",
-            user_component_reviews = "catalogs/user-component-reviews.csv applies the user's in-game developer component reviews (imported from dev/system-review-overrides.csv) as the highest-priority component role overrides after P; each row's component OMS identity is verified and the resulting roles are protected from ORB6 promotion",
-            kinematic_classification = "unreviewed components: a relative tangential velocity versus the primary above 75 km/s (4.740470 * |delta proper motion| * system distance, primary distance preferred) classifies V; otherwise a most-recent primary-anchored separation under 10 arcseconds classifies C; remaining components fall back to WDS flags and the extreme-motion heuristic",
+            user_component_reviews = "catalogs/user-component-reviews.csv applies the user's in-game developer component reviews (imported from dev/system-review-overrides.csv) as the highest-priority component role overrides after P; each row's component OMS identity is verified and the resulting roles are protected from ORB6 promotion. Reset to empty for the velocity-scheme clean slate; prior desired types preserved in velocity-fallback-reviews.csv.",
+            velocity_fallback_reviews = "catalogs/velocity-fallback-reviews.csv preserves the desired component types from the user's pre-velocity-scheme reviews; applied with identity verification only when a component's relative velocity cannot be computed, before the WDS-flag/extreme-motion defaults, and not protected from ORB6 promotion",
+            velocity_classification = "unreviewed, non-curated components with a computable relative space velocity versus the primary (3D AT-HYG vx/vy/vz difference in km/s; fallback per-star tangential velocity 4.740470 * pm[arcsec/yr] * own distance[pc] plus radial-velocity term when both recorded, matching the mod's displayed rel Vel): <10 km/s -> C regardless of separation; 10-20 km/s -> Q within 10 arcsec rho (latest primary-anchored measurement, else coordinate separation; unknown rho -> Q), V outside; >=20 km/s -> V",
             missing_wdss = true, shared_athyg_gaia_ids_allowed = true,
             visual_motion_threshold_masyr = 100, visual_motion_primary_fraction = 1.0,
             visual_motion_comparison = "Q only if companion-minus-primary vector norm is strictly >100 mas/year AND strictly greater than primary vector norm; AT-HYG preferred",
-            component_policy = "Supported unique ORB6 individual pairs promote Q/V to C through plot-matched geometry or an exact WDS source-pair match to the measurement-owning representative leaf; other subgroup leaves are not inferred; primary P and I-derived U preserved; otherwise Q for motion-only difference >100 mas/year AND >100% of primary motion, or tentative/conflicting optical evidence; V for uncontested explicit optical notes or WDS S/U/Y",
+            component_policy = "Supported unique ORB6 individual pairs promote Q/V to C through plot-matched geometry or an exact WDS source-pair match to the measurement-owning representative leaf, regardless of relative velocity; other subgroup leaves are not inferred; primary P and I-derived U preserved; curated famous-system roles and user reviews outrank the velocity scheme; components with computable relative velocity classify per velocity_classification; unknown-velocity components use preserved fallback review types, then Q for motion-only difference >100 mas/year AND >100% of primary motion or tentative/conflicting optical evidence, and V for uncontested explicit optical notes or WDS S/U/Y",
             limitations = new[] { "Unrecognized or conflicting hierarchies require review", "Positional associations require scientific review",
                 "No universal exact WDS-Gaia crossmatch supplied", "No structured WDSS file supplied",
                 "Unresolved WDS records remain in match-review.csv", "Default binary generation retains magnitude filtering; catalog associations remain provisional" }
