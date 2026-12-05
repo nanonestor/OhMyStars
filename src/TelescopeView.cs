@@ -1,21 +1,23 @@
 using Brutal.ImGuiApi;
 using Brutal.Numerics;
 using Core;
+using HarmonyLib;
 using KSA;
 using System.Globalization;
+using System.Reflection.Emit;
 
 namespace OhMyStars;
 
 // Telescope tab + secondary-viewport camera for the Hubble tube part
 // (HubbleTube_Prefab_MainTube, see parts/hubble). Activation drives the
-// part's stock PowerConsumer (LightSwitch semantics, exactly like the game's
-// light parts): the game's own update loop bills the 2.1 kW draw against the
-// vehicle's batteries and reports the consumption state back. The view uses
+// part's stock PowerConsumer. The game's update loop also bills the stabilizer's
+// 0.5 kW through that consumer without changing the telescope switch. The view uses
 // the stock secondary-viewport lease (the docking-camera mechanism) with the
 // camera aimed along the fore connector = telescope boresight.
 internal static class TelescopeView {
 
     public static bool shouldStabilize = false;
+    private const float StabilizeWatts = 500f;
     private const string PartTemplateId = "HubbleTube_Prefab_MainTube";
     private const string BoresightConnectorId = "_connector1";
 
@@ -89,12 +91,78 @@ internal static class TelescopeView {
     private static Vehicle? _vehicle;
     private static Part? _part;
     private static PowerConsumer? _consumer;
+    private static volatile PowerConsumer? _powerConsumer;
     private static Part.Connector? _boresight;
     private static KeyframeAnimationModule? _doorAnimation;
 
     internal static bool IsActive => _consumer is { LightIsActive: true };
 
     private static bool IsPowered => _consumer?.IsSwitchedOn() ?? false;
+
+    internal static void ApplyPatches(Harmony harmony) {
+        harmony.CreateClassProcessor(typeof(PowerUpdatePatch)).Patch();
+        harmony.CreateClassProcessor(typeof(PowerSavePatch)).Patch();
+    }
+
+    private static bool UsesStabilizerPower(PowerConsumer consumer) =>
+        shouldStabilize && consumer == _powerConsumer &&
+        consumer.Parent.Tree?.OwningVehicle is Vehicle vehicle && vehicle == Program.ControlledVehicle;
+
+    private static bool ConsumerRequested(PowerConsumer consumer) =>
+        consumer.LightIsActive || UsesStabilizerPower(consumer);
+
+    private static Watts ConsumerDraw(PowerConsumer consumer) {
+        if(!UsesStabilizerPower(consumer))
+            return consumer.Consumed;
+        return consumer.LightIsActive ? consumer.Consumed + StabilizeWatts : new Watts(StabilizeWatts);
+    }
+
+    private static Joules ConsumerEnergy(PowerConsumer consumer, double seconds) =>
+        ConsumerDraw(consumer).Integrate(seconds);
+
+    [HarmonyPatch(typeof(PowerConsumer), nameof(PowerConsumer.UpdateModules))]
+    private static class PowerUpdatePatch {
+        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) {
+            var switchField = AccessTools.Field(typeof(PowerConsumer), nameof(PowerConsumer.LightIsActive));
+            var drawField = AccessTools.Field(typeof(PowerConsumer), nameof(PowerConsumer.Consumed));
+            var requestedMethod = AccessTools.Method(typeof(TelescopeView), nameof(ConsumerRequested));
+            var integrateMethod = AccessTools.Method(typeof(Watts), nameof(Watts.Integrate));
+            var energyMethod = AccessTools.Method(typeof(TelescopeView), nameof(ConsumerEnergy));
+            int switches = 0;
+            int draws = 0;
+            int integrations = 0;
+            foreach(CodeInstruction instruction in instructions) {
+                if(instruction.LoadsField(switchField)) {
+                    instruction.opcode = OpCodes.Call;
+                    instruction.operand = requestedMethod;
+                    switches++;
+                }
+                else if(instruction.opcode == OpCodes.Ldflda && Equals(instruction.operand, drawField)) {
+                    instruction.opcode = OpCodes.Nop;
+                    instruction.operand = null;
+                    draws++;
+                }
+                else if(instruction.Calls(integrateMethod)) {
+                    instruction.opcode = OpCodes.Call;
+                    instruction.operand = energyMethod;
+                    integrations++;
+                }
+                yield return instruction;
+            }
+            if(switches != 1 || draws != 1 || integrations != 1)
+                throw new InvalidOperationException("PowerConsumer.UpdateModules no longer has the expected power switch and draw fields.");
+        }
+    }
+
+    // The consumer's active state includes stabilization, but its saved switch represents the telescope.
+    [HarmonyPatch(typeof(PowerConsumer), nameof(PowerConsumer.GetSaveData))]
+    private static class PowerSavePatch {
+        private static void Postfix(PowerConsumer __instance, ModuleBase.SaveDataBase? __result) {
+            if(__instance == _powerConsumer && !__instance.LightIsActive &&
+               __result is PowerConsumer.SaveData data)
+                data.Active = false;
+        }
+    }
 
     private static KeyframeAnimationModule.DeploymentState DoorState {
         get {
@@ -111,6 +179,7 @@ internal static class TelescopeView {
     // viewport in sync with the part and vehicle state.
     internal static void Update() {
         FindTelescope();
+        _powerConsumer = _consumer;
 
         if(!TelescopePresent) {
             ReleaseViewport();
@@ -265,7 +334,7 @@ internal static class TelescopeView {
             return;
         }
         string text = $"Charge {FormatEnergy(charge)} / {FormatEnergy(capacity)}";
-        if(IsActive) {
+        if(IsActive || shouldStabilize) {
             text += $"   Draw {FormatPower(draw)}";
         }
         ImGui.TextColored(in ConsoleStyle.TextMuted, text);
@@ -281,7 +350,7 @@ internal static class TelescopeView {
         DrawElectricalReadout();
 
         bool active = IsActive;
-        if(ImGui.Button(active ? "Deactivate Telescope" : "Activate Telescope")) {
+        if (OhMyStarsWindow.DrawCustomButton("Telescope Main Power", active)) {
             if(active) {
                 Deactivate();
             }
@@ -344,7 +413,7 @@ internal static class TelescopeView {
 
         }
         if (ImGui.IsItemHovered()) {
-            ImGui.SetTooltip("Stabilize small residual rotation rates.");
+            ImGui.SetTooltip("Stabilize small residual rotation rates. Adds 0.5 kW of power draw.");
         }
 
         ImGui.Separator();

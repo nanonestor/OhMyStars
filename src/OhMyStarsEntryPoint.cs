@@ -21,6 +21,7 @@ public class OhMyStarsEntryPoint {
         OhMyStarsSettingsStore.Load();
         SaveLoadObserver.ApplyPatches(_harmony);
         StarOrientationObserver.ApplyPatches(_harmony);
+        TelescopeView.ApplyPatches(_harmony);
 
         StellariumRenderer.Init();
         OhMyStarsWindow.LoadSettings();

@@ -16,6 +16,10 @@ values are matched to decoded stock textures so the foil does not glint
 General notes on building KSA parts live in
 [docs/custom-parts.md](../../docs/custom-parts.md).
 
+The telescope draws 2.1 kW while active. Stabilize adds 0.5 kW, including
+when the telescope itself is inactive. Stabilization does not stop when
+power runs out.
+
 Attachment connectors match the real telescope's appendage locations:
 
 | Connector | Location | Purpose |

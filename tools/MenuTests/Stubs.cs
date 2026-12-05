@@ -51,6 +51,12 @@ namespace OhMyStars {
         internal static void ApplyPatches(Harmony harmony) { }
     }
 
+    internal static class TelescopeView {
+        internal static void ApplyPatches(Harmony harmony) { }
+        internal static void Update() { }
+        internal static void DrawViewportOverlay() { }
+    }
+
     internal static class StellariumRenderer {
         internal static void Init() { }
         internal static void Draw() { }

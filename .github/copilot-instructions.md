@@ -1,6 +1,6 @@
 # Copilot notes — Oh My Stars (KSA mod)
 
-Last updated: 2026-11-30. Older session details live in
+Last updated: 2026-12-04. Older session details live in
 [docs/session-handoff-2026-10-20.md](../docs/session-handoff-2026-10-20.md) (historical; this file supersedes it).
 
 ## What this is
@@ -45,6 +45,15 @@ dotnet run --project .\tools\MultiTests\MultiTests.csproj -- .\catalogs\oms_cata
   auto-rebuild user-generated star binaries (`CuratedBinaryVersion` is pinned).
 
 ## Current state (2026-11-30)
+
+### Session 2026-12-04 — stabilizer power
+- Stabilize adds 0.5 kW to the telescope's existing consumer, including while
+  the telescope is inactive. It does not stop when power runs out. The
+  consumer's simulation update is patched without changing the telescope's
+  switch; its saved state remains the telescope switch, not the stabilizer.
+- The installed KSA assembly is now `2026.11.25.5949`; `decompiled/` still
+  contains `2026.10.19.5638`. The power update patch was checked against the
+  installed assembly, which has newer power-switch code.
 
 Last commit is v1.7.0 (`ee2aaa3`): deep sky objects, telescope part + mod window tab +
 telescope viewport, UI tweaks, multi-star component reclassifications.
