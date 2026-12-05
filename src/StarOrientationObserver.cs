@@ -1,181 +1,62 @@
 using Brutal.Logging;
 using HarmonyLib;
 using KSA;
-using System.Reflection;
+using Brutal.Numerics;
 
 namespace OhMyStars;
 
+// Star hold for the flight computer. All writes happen in one Vehicle.PrepareWorker prefix, which is
+// the only window where flight computer state survives the game's per-tick pass (writes from frame or
+// draw hooks get erased). The mod never patches the game's mode setters: it reads back the fields it
+// wrote and releases the hold when the live state differs, so any player or game attitude change wins.
+// Kittens go through Vehicle.PrepareWorker too, since KittenEva.PrepareWorker calls base.
 internal static class StarOrientationObserver {
     public static void ApplyPatches(Harmony harmony) {
         harmony.CreateClassProcessor(typeof(PrepareWorkerPatch)).Patch();
-        harmony.CreateClassProcessor(typeof(TrackTargetPatch)).Patch();
-        harmony.CreateClassProcessor(typeof(RateHoldPatch)).Patch();
-        harmony.CreateClassProcessor(typeof(SetNullRotPatch)).Patch();
-        harmony.CreateClassProcessor(typeof(SetStabilizationPatch)).Patch();
-        harmony.CreateClassProcessor(typeof(SetEnumPatch)).Patch();
-        harmony.CreateClassProcessor(typeof(ToggleEnumPatch)).Patch();
-        harmony.CreateClassProcessor(typeof(KittenActionPatch)).Patch();
-        harmony.CreateClassProcessor(typeof(KittenMmuPatch)).Patch();
-    }
-
-    // Every standard mode button/keybind ultimately funnels through Vehicle.SetEnum/ToggleEnum
-    // (see FlightComputerInputData.Apply). Some of those paths (e.g. plain Manual/Auto mode selection
-    // via ToggleAttitudeMode, or a direct AttitudeMode assignment) never touch TrackTarget/RateHold/SetNullRot,
-    // so they must be caught here too or star orientation keeps getting silently reapplied every physics tick.
-    private static bool IsAttitudeModeChange(Enum? enumValue) {
-        return enumValue is FlightComputerAttitudeMode ||
-               enumValue is VehicleReferenceFrame ||
-               (enumValue is FlightComputerAttitudeTrackTarget target && target != FlightComputerAttitudeTrackTarget.Custom);
     }
 
     [HarmonyPatch(typeof(Vehicle), nameof(Vehicle.PrepareWorker))]
     private static class PrepareWorkerPatch {
         static void Prefix(Vehicle __instance) {
+            // This is the only window where flight computer state survives the game's per-tick pass.
+            // First, if the player has changed the live attitude state, release the star hold.
             try {
-                // A pending disengage runs the rate-hold on this tick in place of the star reapply,
-                // so the mode change happens atomically on the mod's own pass with no stale write.
-                if(OhMyStarsWindow.IsDisengagePending(__instance)) {
-                    OhMyStarsWindow.DisengagePending(__instance);
-                    return;
-                }
-
-                // Every vehicle re-applies its own remembered star orientation. Nothing is gated on
-                // Program.ControlledVehicle, so switching control neither transfers star orientation
-                // to the newly controlled vehicle nor discards the state the previous one was left in.
-                if(OhMyStarsWindow.TryGetOrientedStar(__instance, out int hip)) {
-                    OhMyStarsWindow.ApplyStarOrientation(__instance, hip);
-                } else if(OhMyStarsWindow.IsTrackStarsVehicle(__instance)) {
-                    // The Track Stars rate hold is reapplied the same way: mid-frame writes get
-                    // stomped by the game's per-tick state pass, so the fields are asserted here.
-                    OhMyStarsWindow.ApplyTrackStars(__instance);
-                }
+                OhMyStarsWindow.TickStarOrientation(__instance);
             } catch(Exception ex) {
                 DefaultCategory.Log.Warning($"[OhMyStars] PrepareWorker Prefix: {ex}");
             }
-        }
-    }
 
-    [HarmonyPatch(typeof(FlightComputer), nameof(FlightComputer.TrackTarget))]
-    private static class TrackTargetPatch {
-        static void Prefix(FlightComputer __instance, FlightComputerAttitudeTrackTarget target) {
-            try {
-                if(target != FlightComputerAttitudeTrackTarget.Custom) {
-                    OhMyStarsWindow.ClearOrientedStar(__instance);
-                }
-            } catch(Exception ex) {
-                DefaultCategory.Log.Warning($"[OhMyStars] TrackTarget Prefix: {ex}");
+            // Next, zero rotation rates if a zeroing request is pending for this vehicle.
+            if (TelescopeView.shouldStabilize && __instance == Program.ControlledVehicle) {
+                StabilizeRotation(__instance);
             }
         }
-    }
 
-    // Kitten trim actions are the kitten-side equivalents of the game's attitude mode buttons.
-    // ManualTrim writes FlightComputer.AttitudeMode directly, bypassing every patched method above,
-    // so the kitten's star orientation must be dropped here or the mod would keep reapplying it.
-    // (HandleKittenAction is protected, hence the string method name.)
-    [HarmonyPatch(typeof(KittenEva), "HandleKittenAction")]
-    private static class KittenActionPatch {
-        static void Prefix(KittenEva __instance, KittenEvaAction action) {
-            try {
-                if(action is KittenEvaAction.ManualTrim or KittenEvaAction.RateTrim) {
-                    OhMyStarsWindow.ClearOrientedStar(__instance.FlightComputer);
-                }
-            } catch(Exception ex) {
-                DefaultCategory.Log.Warning($"[OhMyStars] KittenAction Prefix: {ex}");
-            }
-        }
-    }
-
-    // While a kitten's MMU is driving the flight computer (ApplyMmuAttitudeTarget runs every physics
-    // step and stomps any mod-set Custom target), the kitten's star orientation is parked via
-    // DetachOrientedStar, which keeps it remembered but stops the mod from fighting the MMU.
-    // When the MMU releases (ResetMmuAttitudeTarget), PrepareWorker re-engages the star. ReadOnlyVehicle
-    // returns the live Vehicle, so the patches below use it as the dictionary key; the exact instance
-    // type does not matter because the key is only ever compared by reference. All three involved
-    // members are non-public, hence the string method names.
-    [HarmonyPatch]
-    private static class KittenMmuPatch {
-        private static IEnumerable<MethodBase> TargetMethods() {
-            MethodBase? apply = AccessTools.Method(typeof(PhysicsBubble), "ApplyMmuAttitudeTarget");
-            if(apply != null)
-                yield return apply;
-
-            MethodBase? reset = AccessTools.Method(typeof(PhysicsBubble), "ResetMmuAttitudeTarget");
-            if(reset != null)
-                yield return reset;
+        // The single-vehicle freefall step re-derives angular velocity from the cached Vehicle.BodyRates
+        // (CurrentBodyRates) whenever the rotation step is skipped, so the cache must be zeroed with the kinematics.
+        private static void ZeroRotationRates(Vehicle vehicle) {
+            PhysicsStates states = vehicle.GetPhysicsStatesMutable();
+            states.SetBodyRates(double3.Zero);
+            BodyRatesSetter.Invoke(vehicle, new object[] { states.GetBodyRates() });
         }
 
-        private static bool Prefix(object[] __args) {
-            try {
-                Vehicle? vehicle = (__args?[0] as VehicleUpdateState)?.ReadOnlyVehicle;
-                if(vehicle != null) {
-                    OhMyStarsWindow.DetachOrientedStar(vehicle);
-                }
-            } catch(Exception ex) {
-                DefaultCategory.Log.Warning($"[OhMyStars] KittenMmu Prefix: {ex}");
-            }
-
-            return true;
+        // Stabilize corrects only residual drift: a spin above StabilizeMaxRate is deliberate, and a rate that
+        // is still changing faster than StabilizeSettleDelta per tick is player input or a manoeuvre.
+        private static void StabilizeRotation(Vehicle vehicle) {
+            double rate = vehicle.BodyRates.Length();
+            bool settled = vehicle == _stabilizeVehicle && Math.Abs(rate - _lastStabilizeRate) < StabilizeSettleDelta;
+            _stabilizeVehicle = vehicle;
+            _lastStabilizeRate = rate;
+            if (settled && rate > 0 && rate <= StabilizeMaxRate)
+                ZeroRotationRates(vehicle);
         }
-    }
 
-    [HarmonyPatch(typeof(FlightComputer), nameof(FlightComputer.RateHold))]
-    private static class RateHoldPatch {
-        static void Prefix(FlightComputer __instance) {
-            try {
-                OhMyStarsWindow.ClearOrientedStar(__instance);
-            } catch(Exception ex) {
-                DefaultCategory.Log.Warning($"[OhMyStars] RateHold Prefix: {ex}");
-            }
-        }
-    }
+        private const double StabilizeMaxRate = 0.01;      // rad/s
+        private const double StabilizeSettleDelta = 1e-4;  // rad/s change per tick
+        private static Vehicle? _stabilizeVehicle;
+        private static double _lastStabilizeRate;
 
-    [HarmonyPatch(typeof(FlightComputer), nameof(FlightComputer.SetNullRot))]
-    private static class SetNullRotPatch {
-        static void Prefix(FlightComputer __instance) {
-            try {
-                OhMyStarsWindow.ClearOrientedStar(__instance);
-            } catch(Exception ex) {
-                DefaultCategory.Log.Warning($"[OhMyStars] SetNullRot Prefix: {ex}");
-            }
-        }
-    }
-
-    [HarmonyPatch(typeof(Vehicle), nameof(Vehicle.SetStabilization))]
-    private static class SetStabilizationPatch {
-        static void Prefix(Vehicle __instance, bool active) {
-            try {
-                if(!active) {
-                    OhMyStarsWindow.ClearOrientedStar(__instance.FlightComputer);
-                }
-            } catch(Exception ex) {
-                DefaultCategory.Log.Warning($"[OhMyStars] SetStabilization Prefix: {ex}");
-            }
-        }
-    }
-
-    [HarmonyPatch(typeof(Vehicle), nameof(Vehicle.SetEnum))]
-    private static class SetEnumPatch {
-        static void Prefix(Vehicle __instance, Enum? enumValue) {
-            try {
-                if(IsAttitudeModeChange(enumValue)) {
-                    OhMyStarsWindow.ClearOrientedStar(__instance.FlightComputer);
-                }
-            } catch(Exception ex) {
-                DefaultCategory.Log.Warning($"[OhMyStars] SetEnum Prefix: {ex}");
-            }
-        }
-    }
-
-    [HarmonyPatch(typeof(Vehicle), nameof(Vehicle.ToggleEnum))]
-    private static class ToggleEnumPatch {
-        static void Prefix(Vehicle __instance, Enum? enumValue) {
-            try {
-                if(IsAttitudeModeChange(enumValue)) {
-                    OhMyStarsWindow.ClearOrientedStar(__instance.FlightComputer);
-                }
-            } catch(Exception ex) {
-                DefaultCategory.Log.Warning($"[OhMyStars] ToggleEnum Prefix: {ex}");
-            }
-        }
+        private static readonly System.Reflection.MethodInfo BodyRatesSetter =
+            typeof(Vehicle).GetProperty(nameof(Vehicle.BodyRates))!.GetSetMethod(true)!;
     }
 }

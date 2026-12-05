@@ -129,6 +129,9 @@
     <Reference Include="ModMenu.Attributes">
       <HintPath>ModMenu.Attributes.dll</HintPath>
     </Reference>
+    <Reference Include="Brutal.*">
+      <HintPath>$(KSAGameDir)\Brutal.*.dll</HintPath>
+    </Reference>
     <Reference Include="Brutal.Core">
       <HintPath>$(KSAGameDir)\Brutal.Core.dll</HintPath>
     </Reference>

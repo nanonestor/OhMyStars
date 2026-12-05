@@ -14,6 +14,8 @@ namespace OhMyStars;
 // the stock secondary-viewport lease (the docking-camera mechanism) with the
 // camera aimed along the fore connector = telescope boresight.
 internal static class TelescopeView {
+
+    public static bool shouldStabilize = false;
     private const string PartTemplateId = "HubbleTube_Prefab_MainTube";
     private const string BoresightConnectorId = "_connector1";
 
@@ -48,7 +50,7 @@ internal static class TelescopeView {
 
     private static bool drawCrosshair = false;
     private static int _zoomIndex = 3;
-    private static int _telescopeTypeIndex = 0;
+    // private static int _telescopeTypeIndex = 0;
     private static bool _viewportClaimFailed;
 
     // Viewport size: the base edge length in pixels, scaled by the multiplier the size dropdown
@@ -319,17 +321,6 @@ internal static class TelescopeView {
             ImGui.EndCombo();
         }
 
-        // // Makes a combo box for selecting the telescope's image orientation.
-        // int telescopeTypeIndex = _telescopeTypeIndex;
-        // if(ImGui.BeginCombo("Image orientation", TelescopeType[telescopeTypeIndex].label)) {
-        //     for(int i = 0; i < TelescopeType.Length; i++) {
-        //         if(ImGui.Selectable(TelescopeType[i].label, i == telescopeTypeIndex)) {
-        //             _telescopeTypeIndex = i;
-        //         }
-        //     }
-        //     ImGui.EndCombo();
-        // }
-
         // Viewport size multiplier: always drawn so the stored selection applies whenever the
         // viewport gets made, and resizes it live when it is already open.
         string SizeLabel(int index) => ViewportSizeMultipliers[index].ToString("0.##", CultureInfo.InvariantCulture) + "x";
@@ -346,12 +337,15 @@ internal static class TelescopeView {
         // Makes a button to toggle the telescope viewport crosshair using the mod's special button maker
         if (OhMyStarsWindow.DrawCustomButton("Crosshair", drawCrosshair)) 
             drawCrosshair = !drawCrosshair;
-        ImGui.SameLine();
-        // Track Stars: hold zero rotation rate relative to the star background (an attitude hold in
-        // the EclBody frame the stars are drawn in). Toggling off restores the previously used
-        // flight computer settings, like the navball star orientation button.
-        if(OhMyStarsWindow.DrawCustomButton("Track Stars", OhMyStarsWindow.IsTrackingStars))
-            OhMyStarsWindow.ToggleTrackStars();
+
+        // Toggles Stabilize, which the vehicle prefix applies each tick to small residual rotation rates.
+        if (OhMyStarsWindow.DrawCustomButton("Stabilize", shouldStabilize)) {
+            shouldStabilize = !shouldStabilize;
+
+        }
+        if (ImGui.IsItemHovered()) {
+            ImGui.SetTooltip("Stabilize small residual rotation rates.");
+        }
 
         ImGui.Separator();
         ImGui.NewLine();

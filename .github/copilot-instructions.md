@@ -186,17 +186,20 @@ contains the `rv`/`vx`/`vy`/`vz` columns the new code requires. Summary:
   full name (1.5x, shared `StarDesignations.ConstellationFullName`) then the full identifier
   list (shared `DrawCatalogIdentifierList`); Deep Sky mode shows label + constellation +
   type/identifiers/magnitude (`DeepSkyView.DrawTelescopeReadout`).
-- IN PROGRESS — "Track Stars" button (Telescope tab, after Crosshair): a second mod flight
-  computer mode next to star orientation. Current working state: Custom track in EclBody
-  commanding the attitude captured at button press (composition matching the game's MMU hold:
-  `Concatenate(GetHelm2Cci(), GetEclBody2Cci(Parent.GetCce2Cci()).Inverse())` → EclBody euler),
-  reapplied per tick from the PrepareWorker prefix (mid-frame flight computer writes get stomped
-  by the game's tick pass), navball display frame switched via AccessTools field access, restore
-  via the shared pending-disengage path, exits via existing game-button patches. Learned: a pure
-  rate hold (TrackTarget None) CANNOT lock the stars - UpdateAttitudeRateError has no attitude
-  feedback and orbit-rate rotation sits inside the rate deadband; a chase-then-lock re-capture
-  variant also did not behave in game and was REVERTED. Open item: user wants true zero-rate
-  behavior (no steering back to the engage attitude) - revisit next session.
+- Star orientation (verified in game): Orient to Star holds the vehicle on a star via the
+  `Custom` track. ONE `Vehicle.PrepareWorker` prefix (`StarOrientationObserver`) calls `OhMyStarsWindow.TickStarOrientation`,
+  the only place the flight computer is written (UI-thread writes are erased by the worker copy-back).
+  The UI (`ToggleOrientToStar`) only records intent in `_orientedVehicles` / `_pendingDisengage`.
+  On first tick the pre-hold state is snapshotted (`_previousAttitudeModes`, including CustomAttitudeTarget).
+  Each tick reads back the fields the mod last wrote (`_appliedStates`: AttitudeMode/Frame/TrackTarget,
+  CustomAttitudeTarget). A mismatch means the player or game changed attitude control: the hold is released
+  without writes, except that a game RATE press (track None, CustomAttitudeTarget still our value) gets the
+  snapshot's CustomAttitudeTarget back, since the game reads that field as the body rate.
+  Known consequence to verify: kitten MMU writes CustomAttitudeTarget each step, so MMU use releases the hold.
+- Track Stars (mod-owned RATE-ECL hold) was removed. It did not fix the drift: the game's own RATE ECL hold
+  drifts with the mod loaded, while it holds with the mod disabled. The RCS explanation was refuted (RCS was
+  already on). The cause is still unknown and needs an A/B test in game with the mod enabled but nothing engaged.
+- Limitation: the game has no pluggable flight-computer mode API; a "custom mode" is a mod claim on existing fields.
 
 ## Catalog cautions (still current)
 

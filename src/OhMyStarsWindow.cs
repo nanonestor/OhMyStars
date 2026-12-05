@@ -141,23 +141,17 @@ internal static class OhMyStarsWindow {
     // vehicle nor loses the state a vehicle was left in.
     private static readonly Dictionary<Vehicle, int> _orientedVehicles = new();
 
-    // The angular-rate command the vehicle had in CustomAttitudeTarget before the mod overwrote it
-    // with star-pointing euler angles. The stock game's rate mode reads CustomAttitudeTarget as the
-    // commanded body rate and its buttons never touch the field (it is the player's persistent rate
-    // command), so the mod must restore the pre-star value on every exit or rate-hold spins wildly.
-    private static readonly Dictionary<Vehicle, double3> _savedRateCommands = new();
-
-    // The attitude mode the vehicle was in when star orientation got engaged on it. Pressing the
-    // Orient to Star button again restores this previous mode, making the button a toggle back out
-    // of the mod's mode into whatever the vehicle had before (rate-hold included).
+    // The flight computer state the vehicle had when star orientation was first applied to it. Its
+    // CustomAttitudeTarget is the player's rate command (rate hold reads that field as the body rate),
+    // and the star hold overwrites it with euler angles, so restoring this snapshot on exit is what
+    // keeps the game's own rate hold from spinning.
     private static readonly Dictionary<Vehicle, PreviousAttitudeMode> _previousAttitudeModes = new();
 
-    // Vehicles pending disengage: their orientation entry stays registered so the mod's
-    // PrepareWorker reapply performs the disengage itself (restoring the previous mode) on the next
-    // tick instead of re-applying the star one final time with stale angles.
+    // Vehicles whose star orientation is to be released on the next PrepareWorker tick. The UI only
+    // records intent here; the flight computer is only written from the PrepareWorker prefix.
     private static readonly HashSet<Vehicle> _pendingDisengage = new();
 
-    private sealed record PreviousAttitudeMode {
+    internal sealed record PreviousAttitudeMode {
         public required FlightComputerAttitudeMode AttitudeMode;
         public required VehicleReferenceFrame AttitudeFrame;
         public required FlightComputerAttitudeTrackTarget AttitudeTrackTarget;
@@ -1546,13 +1540,16 @@ internal static class OhMyStarsWindow {
         return omsId > 0;
     }
 
-    // Vehicles in the mod's Track Stars hold: zero rotation rate relative to the star background,
-    // implemented exactly like the star orientation mode - a Custom attitude track in the EclBody
-    // frame (the frame the stars are drawn in), reapplied every tick from the PrepareWorker prefix.
-    // A plain rate hold (track target None) cannot do this: the game's rate branch has no attitude
-    // feedback (ErrorAngles stays zero) and orbit-rate rotation sits inside the rate deadband.
-    // TargetEuler is the vehicle's attitude captured at engage; Restore is the mode to go back to.
-    private static readonly Dictionary<Vehicle, (PreviousAttitudeMode Restore, double3 TargetEuler)> _trackStarsVehicles = new();
+    // The flight computer fields the mod last wrote for each oriented vehicle, read back after the
+    // write. A later mismatch means the player or the game changed the vehicle's attitude state.
+    private static readonly Dictionary<Vehicle, AppliedFlightState> _appliedStates = new();
+
+    internal sealed record AppliedFlightState {
+        public required FlightComputerAttitudeMode AttitudeMode;
+        public required VehicleReferenceFrame AttitudeFrame;
+        public required FlightComputerAttitudeTrackTarget AttitudeTrackTarget;
+        public required double3 CustomAttitudeTarget;
+    }
 
     public static bool TryGetOrientedStar(Vehicle vehicle, out int hip) {
         hip = 0;
@@ -1565,111 +1562,34 @@ internal static class OhMyStarsWindow {
         _orientedVehicles.Clear();
         _previousAttitudeModes.Clear();
         _pendingDisengage.Clear();
-        _savedRateCommands.Clear();
-        _trackStarsVehicles.Clear();
+        _appliedStates.Clear();
     }
 
-    // Skip the normal PrepareWorker reapply for a vehicle whose disengage is handled this tick.
-    public static bool IsDisengagePending(Vehicle vehicle) {
-        return vehicle != null && _pendingDisengage.Contains(vehicle);
-    }
-
-    // Performs the disengage for a pending vehicle from inside the PrepareWorker reapply: restores
-    // the attitude mode the vehicle had before the mod took over (via the same TrackTarget/RateHold
-    // the game buttons call), with CustomAttitudeTarget cleaned first, then drops the orientation
-    // entry so the mod stops reapplying. Falls back to a rate-hold when no previous mode survived.
-    public static void DisengagePending(Vehicle vehicle) {
-        if(vehicle == null || !_pendingDisengage.Remove(vehicle))
-            return;
-
-        FlightComputer flightComputer = vehicle.FlightComputer;
-        if(_previousAttitudeModes.TryGetValue(vehicle, out PreviousAttitudeMode? previous)) {
-            _previousAttitudeModes.Remove(vehicle);
-            ApplyPreviousAttitudeMode(vehicle, previous);
-        } else {
-            flightComputer.CustomAttitudeTarget = _savedRateCommands.TryGetValue(vehicle, out double3 saved)
-                ? saved
-                : double3.Zero;
-            flightComputer.AttitudeTarget = AttitudeTarget.Zero;
-            flightComputer.RateHold(vehicle.NavBallData.Frame);
-        }
-
-        _savedRateCommands.Remove(vehicle);
-        _orientedVehicles.Remove(vehicle);
-    }
-
-    // Called from the flight computer patches whenever the game itself changes attitude mode on a
-    // vehicle, so that vehicle leaves the mod's star orientation mode. Also called from
-    // DetachOrientedStar, which supplies the vehicle directly. CustomAttitudeTarget holds our
-    // star-pointing euler angles while AttitudeTrackTarget is Custom, but the engine reinterprets
-    // that same field as a body angular rate command once the mode becomes rate-hold (see
-    // UpdateAttitudeTarget: TrackTarget.None routes CustomAttitudeTarget into AttitudeTarget.RatesCci).
-    // SetNullRot does not clear the field - in stock play it only ever holds a zero or player-set
-    // rate - so without this cleanup the leftover star angles would drive a ~1 rad/s spin the
-    // moment the vehicle drops into rate-hold.
-    public static void ClearOrientedStar(FlightComputer? flightComputer) {
-        if(flightComputer == null)
-            return;
-
-        Vehicle? owner = null;
-        foreach(KeyValuePair<Vehicle, int> pair in _orientedVehicles) {
-            if(ReferenceEquals(pair.Key.FlightComputer, flightComputer)) {
-                owner = pair.Key;
-                break;
-            }
-        }
-
-        // The orientation entry is usually already gone on a disengage (removed in ToggleOrientToStar),
-        // so also release the pending-disengage flag for whichever vehicle owns this flight computer,
-        // otherwise the reapply would stay suppressed after the queued button press has run.
-        if(owner == null) {
-            foreach(Vehicle candidate in _pendingDisengage) {
-                if(ReferenceEquals(candidate.FlightComputer, flightComputer)) {
-                    owner = candidate;
-                    break;
-                }
-            }
-        }
-
-        // A Track Stars rate hold is also left whenever the game itself changes attitude mode.
-        if(owner == null) {
-            foreach(Vehicle candidate in _trackStarsVehicles.Keys) {
-                if(ReferenceEquals(candidate.FlightComputer, flightComputer)) {
-                    owner = candidate;
-                    break;
-                }
-            }
-        }
-
-        if(owner != null) {
-            ClearOrientedStar(owner);
-        }
-    }
-
-    // Removes the vehicle from the mod's star orientation mode. These patches (SetNullRot, RateHold,
-    // TrackTarget, etc.) run when the game is leaving the mod's mode, but their Prefix fires BEFORE
-    // the mode actually flips - the computer still reads Custom/EclBody at that point, so an
-    // "already left the mod's mode" check would skip the cleanup entirely. The star euler angles the
-    // mod wrote into CustomAttitudeTarget are about to be read by rate-hold as an angular-rate
-    // command, so hand back the player's pre-star rate command unconditionally.
-    private static void ClearOrientedStar(Vehicle vehicle) {
+    // Ends the mod's hold on a vehicle. Only called from the PrepareWorker tick. With restorePrevious
+    // the vehicle gets back the mode it had before the mod engaged. Otherwise the player (or game) has
+    // already changed attitude control, so nothing is restored except one case: a rate hold on the
+    // mod's leftover star angles. The game's RATE button only changes the track target, so the star
+    // angles would remain a live body-rate command, and they are replaced with the pre-star value.
+    private static void ReleaseHold(Vehicle vehicle, bool restorePrevious) {
         _orientedVehicles.Remove(vehicle);
         _pendingDisengage.Remove(vehicle);
-        _previousAttitudeModes.Remove(vehicle);
-        _trackStarsVehicles.Remove(vehicle);
+        bool applied = _appliedStates.Remove(vehicle, out AppliedFlightState? appliedState);
+        bool hadSnapshot = _previousAttitudeModes.Remove(vehicle, out PreviousAttitudeMode? previous);
+        if(!applied || !hadSnapshot || previous == null || appliedState == null)
+            return;
 
+        if(restorePrevious) {
+            ApplyPreviousAttitudeMode(vehicle, previous);
+            return;
+        }
+
+        // Under track None the game reads CustomAttitudeTarget as a body rate, so the leftover star
+        // angles must not survive a RATE takeover. The snapshot value is the pre-hold rate command.
         FlightComputer flightComputer = vehicle.FlightComputer;
-        flightComputer.CustomAttitudeTarget = _savedRateCommands.TryGetValue(vehicle, out double3 saved)
-            ? saved
-            : double3.Zero;
-        flightComputer.AttitudeTarget = AttitudeTarget.Zero;
-        _savedRateCommands.Remove(vehicle);
-    }
-
-    // Removes the vehicle from the mod's star orientation mode, sanitizing the flight computer
-    // fields via ClearOrientedStar (which hands back the player's pre-star rate command).
-    public static void DetachOrientedStar(Vehicle vehicle) {
-        ClearOrientedStar(vehicle);
+        if(flightComputer.AttitudeTrackTarget == FlightComputerAttitudeTrackTarget.None) {
+            flightComputer.CustomAttitudeTarget = previous.CustomAttitudeTarget;
+            flightComputer.AttitudeTarget = AttitudeTarget.Zero;
+        }
     }
 
     // Whether the mod's star orientation is currently assigned to the controlled vehicle for the
@@ -1686,7 +1606,7 @@ internal static class OhMyStarsWindow {
         return _orientedVehicles.TryGetValue(vehicle, out int orientedHip) && orientedHip == hip;
     }
 
-    private static PreviousAttitudeMode SnapshotAttitudeMode(Vehicle vehicle) {
+    internal static PreviousAttitudeMode SnapshotAttitudeMode(Vehicle vehicle) {
         FlightComputer flightComputer = vehicle.FlightComputer;
         return new PreviousAttitudeMode {
             AttitudeMode = flightComputer.AttitudeMode,
@@ -1702,7 +1622,7 @@ internal static class OhMyStarsWindow {
     // frame. CustomAttitudeTarget is restored/zeroed FIRST because the patches fire before the mode
     // flips (still Custom) and rate-hold reads that field as the body rate command - leaving the
     // mod's star angles there is what caused the wild spin.
-    private static void ApplyPreviousAttitudeMode(Vehicle vehicle, PreviousAttitudeMode previous) {
+    internal static void ApplyPreviousAttitudeMode(Vehicle vehicle, PreviousAttitudeMode previous) {
         FlightComputer flightComputer = vehicle.FlightComputer;
         if(previous.AttitudeTrackTarget is FlightComputerAttitudeTrackTarget.None or FlightComputerAttitudeTrackTarget.Custom) {
             flightComputer.CustomAttitudeTarget = previous.CustomAttitudeTarget;
@@ -1727,52 +1647,31 @@ internal static class OhMyStarsWindow {
         AccessTools.FieldRefAccess<Vehicle, NavBallData>(vehicle, "_navBallData").Frame = previous.NavballFrame;
     }
 
-    // Marks the vehicle for disengage; the mod's PrepareWorker reapply performs the previous-mode
-    // restore on the next tick, atomically with no stale star-angle write interleaving.
-    private static void PressGameRateButton(Vehicle vehicle) {
-        _pendingDisengage.Add(vehicle);
-    }
-
     // Toggles star orientation for the given star on the currently controlled vehicle. Pressing the
-    // button while the vehicle is still in the mod's orientation mode disengages it into the game's
-    // own Rate mode. Leaving star orientation any other way is done via the game's own standard
-    // mode buttons/keybinds, which the flight computer patches detect and react to per vehicle.
+    // button while the vehicle is already oriented to that star disengages it, restoring the mode the
+    // vehicle had before. This runs on the UI thread, so it only records intent; the flight computer
+    // is written from TickStarOrientation in the PrepareWorker prefix (writes made here get erased by
+    // the worker copy-back). Leaving star orientation any other way (game mode buttons, keybinds, MMU,
+    // trim) is noticed by the per-tick state check and releases the hold without fighting it.
     public static void ToggleOrientToStar(int hip) {
         Vehicle? vehicle = Program.ControlledVehicle;
         if(vehicle == null || hip <= 0)
             return;
 
-        // Pressing the button on the star the vehicle is already oriented to toggles the mod's mode
-        // off into the game's own Rate mode. The entry stays registered so the mod's PrepareWorker
-        // reapply performs the rate-hold cleanly on the next tick.
         if(IsOrientedToStar(hip)) {
             DefaultCategory.Log.Info($"[OhMyStars] ToggleOrientToStar disengage vehicle={vehicle.Id} hip={hip}");
-            PressGameRateButton(vehicle);
+            _orientedVehicles.Remove(vehicle);
+            _pendingDisengage.Add(vehicle);
             return;
         }
 
-        // Engaging (or retargeting to a different star). Snapshot the attitude mode in effect right
-        // now, before the mod takes over - but if the vehicle is already star-oriented, its current
-        // mode is the mod's own Custom/EclBody mode, which is meaningless as a "previous mode", so
-        // keep the snapshot taken when the mod first engaged instead. Also capture the player's rate
-        // command the first time the mod takes over so it can be handed back when the mod leaves.
         bool alreadyOriented = _orientedVehicles.ContainsKey(vehicle);
-        if(!alreadyOriented) {
-            FlightComputer flightComputer = vehicle.FlightComputer;
-            // A Track Stars hold is one of the mod's own modes too: chain its original restore
-            // point instead of snapshotting the hold itself.
-            _previousAttitudeModes[vehicle] = _trackStarsVehicles.Remove(vehicle, out var trackHold)
-                ? trackHold.Restore
-                : SnapshotAttitudeMode(vehicle);
-            _savedRateCommands[vehicle] = flightComputer.CustomAttitudeTarget;
-        }
-
         _orientedVehicles[vehicle] = hip;
+        _pendingDisengage.Remove(vehicle);
         DefaultCategory.Log.Info($"[OhMyStars] ToggleOrientToStar engage vehicle={vehicle.Id} hip={hip} (alreadyOriented={alreadyOriented})");
-        ApplyStarOrientation(vehicle, hip);
     }
 
-    public static void ApplyStarOrientation(Vehicle vehicle, int hip) {
+    private static void ApplyStarOrientation(Vehicle vehicle, int hip) {
         if(hip <= 0 || vehicle == null)
             return;
 
@@ -1860,79 +1759,67 @@ internal static class OhMyStarsWindow {
         vehicle.FlightComputer.AttitudeFrame = VehicleReferenceFrame.EclBody;
         vehicle.FlightComputer.AttitudeTrackTarget = FlightComputerAttitudeTrackTarget.Custom;
         vehicle.FlightComputer.CustomAttitudeTarget = new double3(roll, yaw, pitch);
+        _appliedStates[vehicle] = ReadAppliedState(vehicle);
     }
 
-    // Whether the controlled vehicle is in the mod's Track Stars rate hold.
-    public static bool IsTrackingStars {
-        get {
-            Vehicle? vehicle = Program.ControlledVehicle;
-            return vehicle != null && _trackStarsVehicles.ContainsKey(vehicle);
-        }
-    }
-
-    // Whether this vehicle is in the mod's Track Stars rate hold (PrepareWorker reapply check).
-    public static bool IsTrackStarsVehicle(Vehicle vehicle) =>
-        vehicle != null && _trackStarsVehicles.ContainsKey(vehicle);
-
-    // The vehicle's current attitude as EclBody euler angles, composed the same way the game's own
-    // MMU attitude hold builds its EnuBody command (PhysicsBubble.ApplyMmuAttitudeTarget).
-    private static double3 CurrentEclBodyEuler(Vehicle vehicle) {
-        doubleQuat eclBody2Cci = VehicleReferenceFrameEx.GetEclBody2Cci(vehicle.Parent.GetCce2Cci());
-        doubleQuat attitude = doubleQuat.Concatenate(vehicle.GetHelm2Cci(), eclBody2Cci.Inverse());
-        return VehicleReferenceFrame.EclBody.QuaternionToEulerAngles(attitude);
-    }
-
-    // The Track Stars mode fields, mirroring ApplyStarOrientation: a Custom attitude track in the
-    // EclBody frame commanding the attitude captured at engage time, so the vehicle holds zero
-    // rotation rate relative to the stars with full attitude feedback. Mid-frame writes get
-    // stomped by the game's own per-tick state pass, so this is reapplied from the PrepareWorker
-    // prefix every tick using direct field writes.
-    public static void ApplyTrackStars(Vehicle vehicle) {
-        if(vehicle == null || !_trackStarsVehicles.TryGetValue(vehicle, out var hold))
-            return;
+    internal static AppliedFlightState ReadAppliedState(Vehicle vehicle) {
         FlightComputer flightComputer = vehicle.FlightComputer;
-        flightComputer.AttitudeMode = FlightComputerAttitudeMode.Auto;
-        flightComputer.AttitudeFrame = VehicleReferenceFrame.EclBody;
-        flightComputer.AttitudeTrackTarget = FlightComputerAttitudeTrackTarget.Custom;
-        flightComputer.CustomAttitudeTarget = hold.TargetEuler;
+        return new AppliedFlightState {
+            AttitudeMode = flightComputer.AttitudeMode,
+            AttitudeFrame = flightComputer.AttitudeFrame,
+            AttitudeTrackTarget = flightComputer.AttitudeTrackTarget,
+            CustomAttitudeTarget = flightComputer.CustomAttitudeTarget
+        };
     }
 
-    // Toggles the Track Stars hold on the controlled vehicle, mirroring how star orientation
-    // engages/disengages its custom mode. Engaging captures the vehicle's current attitude as
-    // EclBody euler angles, composed the same way the game's own MMU attitude hold builds its
-    // EnuBody command (PhysicsBubble.ApplyMmuAttitudeTarget). Toggling off restores the previously
-    // used flight computer settings through the same pending-disengage path (applied on the mod's
-    // own PrepareWorker pass, where the write sticks). Leaving the hold through the game's own
-    // mode buttons is detected by the existing flight computer patches (ClearOrientedStar).
-    public static void ToggleTrackStars() {
-        Vehicle? vehicle = Program.ControlledVehicle;
+    internal static bool MatchesAppliedState(AppliedFlightState live, AppliedFlightState applied) {
+        return live.AttitudeMode == applied.AttitudeMode
+            && live.AttitudeFrame == applied.AttitudeFrame
+            && live.AttitudeTrackTarget == applied.AttitudeTrackTarget
+            && live.CustomAttitudeTarget.X == applied.CustomAttitudeTarget.X
+            && live.CustomAttitudeTarget.Y == applied.CustomAttitudeTarget.Y
+            && live.CustomAttitudeTarget.Z == applied.CustomAttitudeTarget.Z;
+    }
+
+    // Per-tick driver, called from the Vehicle.PrepareWorker prefix: the only window in which the
+    // flight computer may be written (anything written elsewhere is overwritten by the worker
+    // copy-back). A disengage restores the previous mode if the mod's hold is still intact. If the
+    // live flight computer no longer matches what the mod last wrote, the player or game took over
+    // attitude control, so the hold is released without fighting that change. Otherwise the star
+    // hold is (re)applied, taking the pre-hold snapshot on the first tick.
+    public static void TickStarOrientation(Vehicle vehicle) {
         if(vehicle == null)
             return;
 
-        if(_trackStarsVehicles.Remove(vehicle, out var hold)) {
-            DefaultCategory.Log.Info($"[OhMyStars] ToggleTrackStars disengage vehicle={vehicle.Id}");
-            _previousAttitudeModes[vehicle] = hold.Restore;
-            PressGameRateButton(vehicle);
+        if(_pendingDisengage.Contains(vehicle)) {
+            bool intact = _appliedStates.TryGetValue(vehicle, out AppliedFlightState? pendingApplied)
+                && MatchesAppliedState(ReadAppliedState(vehicle), pendingApplied);
+            ReleaseHold(vehicle, restorePrevious: intact);
             return;
         }
 
-        // If the vehicle is in the mod's star orientation mode, chain that mode's original restore
-        // point instead of snapshotting the mod's own Custom/EclBody state, and take the vehicle
-        // out of star orientation so the two reapplies don't fight.
-        if(!_previousAttitudeModes.Remove(vehicle, out PreviousAttitudeMode? previous))
-            previous = SnapshotAttitudeMode(vehicle);
-        _orientedVehicles.Remove(vehicle);
-        _savedRateCommands.Remove(vehicle);
+        if(!_orientedVehicles.TryGetValue(vehicle, out int hip) || hip <= 0)
+            return;
 
-        // Current attitude in the star-background (EclBody) frame.
-        double3 targetEuler = CurrentEclBodyEuler(vehicle);
+        if(_appliedStates.TryGetValue(vehicle, out AppliedFlightState? applied)) {
+            AppliedFlightState live = ReadAppliedState(vehicle);
+            if(!MatchesAppliedState(live, applied)) {
+                string snapshotRate = _previousAttitudeModes.TryGetValue(vehicle, out PreviousAttitudeMode? snap)
+                    ? $"{snap.CustomAttitudeTarget} (snapshot track={snap.AttitudeTrackTarget})"
+                    : "none";
+                DefaultCategory.Log.Info($"[OhMyStars] Star orientation released by external attitude change vehicle={vehicle.Id} " +
+                    $"expected mode={applied.AttitudeMode} frame={applied.AttitudeFrame} track={applied.AttitudeTrackTarget} " +
+                    $"live mode={live.AttitudeMode} frame={live.AttitudeFrame} track={live.AttitudeTrackTarget} " +
+                    $"live custom={live.CustomAttitudeTarget} snapshot custom={snapshotRate} " +
+                    $"body rates={vehicle.BodyRates} integrals={vehicle.FlightComputer.ErrorAngleIntegrals}");
+                ReleaseHold(vehicle, restorePrevious: false);
+                return;
+            }
+        } else if(!_previousAttitudeModes.ContainsKey(vehicle)) {
+            _previousAttitudeModes[vehicle] = SnapshotAttitudeMode(vehicle);
+        }
 
-        _trackStarsVehicles[vehicle] = (previous, targetEuler);
-        // Switch the navball display to the star frame alongside the mode, like the game's own
-        // frame buttons do; _navBallData is only exposed read-only, hence the field access.
-        AccessTools.FieldRefAccess<Vehicle, NavBallData>(vehicle, "_navBallData").Frame = VehicleReferenceFrame.EclBody;
-        ApplyTrackStars(vehicle);
-        DefaultCategory.Log.Info($"[OhMyStars] ToggleTrackStars engage vehicle={vehicle.Id}");
+        ApplyStarOrientation(vehicle, hip);
     }
 
     public static bool TryGetStarPointer(out int hip, out double3? catalogDirection,
