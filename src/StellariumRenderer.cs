@@ -1,4 +1,5 @@
 using Brutal.ImGuiApi;
+using Brutal.Logging;
 using Brutal.Numerics;
 using KSA;
 using System;
@@ -99,11 +100,27 @@ internal unsafe static class StellariumRenderer {
         if(draw_list == null)
             return;
 
-        DrawOverlaySet(draw_list.Value, camera, viewport->Pos, viewport->Size, interactive: true);
-
-        ImGui.End();
+        // CreateWindow has already called ImGui.Begin, so End must run even if the overlay throws;
+        // otherwise ImGui reports "Missing End()" every frame.
+        try {
+            DrawOverlaySet(draw_list.Value, camera, viewport->Pos, viewport->Size, interactive: true);
+        } catch(Exception ex) {
+            ReportOverlayFailure(ex);
+        } finally {
+            ImGui.End();
+        }
 
         StarPicker.DrawWindows();
+    }
+
+    private static bool _overlayFailureLogged;
+
+    // Logged once so a persistent failure does not flood the log every frame.
+    private static void ReportOverlayFailure(Exception ex) {
+        if(_overlayFailureLogged)
+            return;
+        _overlayFailureLogged = true;
+        DefaultCategory.Log.Warning($"[OhMyStars] Sky overlay draw failed: {ex}");
     }
 
     // The shared sky-overlay pass, drawn over the main view every frame and
